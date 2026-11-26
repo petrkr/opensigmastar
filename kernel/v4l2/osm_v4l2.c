@@ -30,6 +30,8 @@
 #define OSM_HEIGHT	1080
 #define OSM_FPS		20
 #define OSM_SIZE	(OSM_WIDTH * OSM_HEIGHT * 3 / 2)
+/* Node slots: one capture node per VPE output port. */
+#define OSM_NPORTS	1
 
 static int video_nr = -1;
 module_param(video_nr, int, 0444);
@@ -40,65 +42,95 @@ struct osm_buf {
 	struct list_head list;
 };
 
-struct osm_dev {
-	struct platform_device *pdev;
-	struct v4l2_device v4l2;
+struct osm_dev;
+
+/* one video node: NV12 of a VPE output port */
+struct osm_node {
+	struct osm_dev *d;
 	struct video_device vdev;
 	struct vb2_queue q;
-	struct v4l2_ctrl_handler hdl;
-	struct v4l2_ctrl *c_auto, *c_exp, *c_gain, *c_bias, *c_plf;
-	s32 exp_set, gain_set;	/* values for the fixed modes, 100 us / 1024 = 1x */
 	struct mutex lock;		/* ioctls, queue */
-	struct mutex be_lock;		/* backend (un)registration */
-	const struct osm_v4l2_backend *be;
 	spinlock_t qlock;		/* bufs */
 	struct list_head bufs;
 	wait_queue_head_t wq;
 	struct task_struct *thread;
 	u32 sequence;
+};
+
+struct osm_dev {
+	struct platform_device *pdev;
+	struct v4l2_device v4l2;
+	struct osm_node node[OSM_NPORTS];	/* NV12 per port */
+	struct v4l2_ctrl_handler hdl;	/* image controls */
+	struct v4l2_ctrl *c_auto, *c_exp, *c_gain, *c_bias, *c_plf;
+	s32 exp_set, gain_set;	/* values for the fixed modes, 100 us / 1024 = 1x */
+	struct mutex be_lock;		/* backend (un)registration, start/stop */
+	const struct osm_v4l2_backend *be;
 	bool registered;
 };
 
 static struct osm_dev *odev;
 
+/* the backend pipeline runs (any node streams); be_lock held */
+static bool osm_streaming(struct osm_dev *d)
+{
+	int i;
+
+	for (i = 0; i < OSM_NPORTS; i++)
+		if (d->node[i].thread)
+			return true;
+	return false;
+}
+
+static struct osm_buf *osm_take_buf(struct osm_node *n)
+{
+	struct osm_buf *b;
+
+	wait_event_interruptible(n->wq, kthread_should_stop() || !list_empty(&n->bufs));
+	if (kthread_should_stop())
+		return NULL;
+	spin_lock_irq(&n->qlock);
+	b = list_first_entry_or_null(&n->bufs, struct osm_buf, list);
+	if (b)
+		list_del(&b->list);
+	spin_unlock_irq(&n->qlock);
+	return b;
+}
+
+static void osm_put_back(struct osm_node *n, struct osm_buf *b, int ret)
+{
+	/* nothing yet: keep the buffer for the next try */
+	spin_lock_irq(&n->qlock);
+	list_add(&b->list, &n->bufs);
+	spin_unlock_irq(&n->qlock);
+	if (ret != -EAGAIN) {
+		pr_warn_ratelimited("osm_v4l2: read: %d\n", ret);
+		msleep(20);
+	}
+}
+
 static int osm_thread(void *data)
 {
-	struct osm_dev *d = data;
+	struct osm_node *n = data;
+	struct osm_dev *d = n->d;
 	const struct osm_v4l2_backend *be = d->be;
 
 	while (!kthread_should_stop()) {
-		struct osm_buf *b = NULL;
+		struct osm_buf *b = osm_take_buf(n);
 		u64 ts = 0;
 		int ret;
 
-		wait_event_interruptible(d->wq, kthread_should_stop() ||
-					 !list_empty(&d->bufs));
-		if (kthread_should_stop())
-			break;
-		spin_lock_irq(&d->qlock);
-		b = list_first_entry_or_null(&d->bufs, struct osm_buf, list);
-		if (b)
-			list_del(&b->list);
-		spin_unlock_irq(&d->qlock);
 		if (!b)
 			continue;
-
 		ret = be->read_frame(be->priv, vb2_plane_vaddr(&b->vb.vb2_buf, 0),
 				     OSM_SIZE, &ts);
 		if (ret) {
-			/* nothing yet: keep the buffer for the next try */
-			spin_lock_irq(&d->qlock);
-			list_add(&b->list, &d->bufs);
-			spin_unlock_irq(&d->qlock);
-			if (ret != -EAGAIN) {
-				pr_warn_ratelimited("osm_v4l2: read_frame: %d\n", ret);
-				msleep(20);
-			}
+			osm_put_back(n, b, ret);
 			continue;
 		}
 		vb2_set_plane_payload(&b->vb.vb2_buf, 0, OSM_SIZE);
 		b->vb.vb2_buf.timestamp = ts ? ts : ktime_get_ns();
-		b->vb.sequence = d->sequence++;
+		b->vb.sequence = n->sequence++;
 		b->vb.field = V4L2_FIELD_NONE;
 		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
@@ -126,27 +158,27 @@ static int osm_buf_prepare(struct vb2_buffer *vb)
 
 static void osm_buf_queue(struct vb2_buffer *vb)
 {
-	struct osm_dev *d = vb2_get_drv_priv(vb->vb2_queue);
+	struct osm_node *n = vb2_get_drv_priv(vb->vb2_queue);
 	struct osm_buf *b = container_of(to_vb2_v4l2_buffer(vb), struct osm_buf, vb);
 	unsigned long flags;
 
-	spin_lock_irqsave(&d->qlock, flags);
-	list_add_tail(&b->list, &d->bufs);
-	spin_unlock_irqrestore(&d->qlock, flags);
-	wake_up(&d->wq);
+	spin_lock_irqsave(&n->qlock, flags);
+	list_add_tail(&b->list, &n->bufs);
+	spin_unlock_irqrestore(&n->qlock, flags);
+	wake_up(&n->wq);
 }
 
-static void osm_return_bufs(struct osm_dev *d, enum vb2_buffer_state st)
+static void osm_return_bufs(struct osm_node *n, enum vb2_buffer_state st)
 {
-	struct osm_buf *b, *n;
+	struct osm_buf *b, *t;
 	unsigned long flags;
 
-	spin_lock_irqsave(&d->qlock, flags);
-	list_for_each_entry_safe(b, n, &d->bufs, list) {
+	spin_lock_irqsave(&n->qlock, flags);
+	list_for_each_entry_safe(b, t, &n->bufs, list) {
 		list_del(&b->list);
 		vb2_buffer_done(&b->vb.vb2_buf, st);
 	}
-	spin_unlock_irqrestore(&d->qlock, flags);
+	spin_unlock_irqrestore(&n->qlock, flags);
 }
 
 
@@ -226,7 +258,7 @@ static int osm_s_ctrl(struct v4l2_ctrl *c)
 
 	/* the handler has its own lock; be_lock orders this against start/stop */
 	mutex_lock(&d->be_lock);
-	if (!d->thread) {
+	if (!osm_streaming(d)) {
 		/* not streaming: osm_replay_ctrls() applies the values at the start */
 		if (c->id == V4L2_CID_EXPOSURE_AUTO) {
 			if (d->c_exp->is_new)
@@ -261,7 +293,7 @@ static int osm_g_volatile_ctrl(struct v4l2_ctrl *c)
 	int ret;
 
 	mutex_lock(&d->be_lock);
-	if (!d->thread) {
+	if (!osm_streaming(d)) {
 		mutex_unlock(&d->be_lock);
 		return 0;	/* keep the stored values */
 	}
@@ -330,7 +362,8 @@ static int osm_init_ctrls(struct osm_dev *d)
 
 static int osm_start_streaming(struct vb2_queue *q, unsigned int count)
 {
-	struct osm_dev *d = vb2_get_drv_priv(q);
+	struct osm_node *n = vb2_get_drv_priv(q);
+	struct osm_dev *d = n->d;
 	int ret;
 
 	mutex_lock(&d->be_lock);
@@ -342,11 +375,11 @@ static int osm_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto put;
 	osm_replay_ctrls(d);
-	d->sequence = 0;
-	d->thread = kthread_run(osm_thread, d, "osm_v4l2");
-	if (IS_ERR(d->thread)) {
-		ret = PTR_ERR(d->thread);
-		d->thread = NULL;
+	n->sequence = 0;
+	n->thread = kthread_run(osm_thread, n, "osm_v4l2");
+	if (IS_ERR(n->thread)) {
+		ret = PTR_ERR(n->thread);
+		n->thread = NULL;
 		d->be->stop(d->be->priv);
 		goto put;
 	}
@@ -356,23 +389,24 @@ put:
 	module_put(d->be->owner);
 err:
 	mutex_unlock(&d->be_lock);
-	osm_return_bufs(d, VB2_BUF_STATE_QUEUED);
+	osm_return_bufs(n, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
 static void osm_stop_streaming(struct vb2_queue *q)
 {
-	struct osm_dev *d = vb2_get_drv_priv(q);
+	struct osm_node *n = vb2_get_drv_priv(q);
+	struct osm_dev *d = n->d;
 
 	mutex_lock(&d->be_lock);
-	if (d->thread) {
-		kthread_stop(d->thread);
-		d->thread = NULL;
+	if (n->thread) {
+		kthread_stop(n->thread);
+		n->thread = NULL;
 		d->be->stop(d->be->priv);
 		module_put(d->be->owner);
 	}
 	mutex_unlock(&d->be_lock);
-	osm_return_bufs(d, VB2_BUF_STATE_ERROR);
+	osm_return_bufs(n, VB2_BUF_STATE_ERROR);
 }
 
 static const struct vb2_ops osm_vb2_ops = {
@@ -470,28 +504,31 @@ static int osm_g_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 	return 0;
 }
 
+#define OSM_COMMON_IOCTLS						\
+	.vidioc_querycap = osm_querycap,				\
+	.vidioc_enum_input = osm_enum_input,				\
+	.vidioc_g_input = osm_g_input,					\
+	.vidioc_s_input = osm_s_input,					\
+	.vidioc_enum_framesizes = osm_enum_framesizes,			\
+	.vidioc_enum_frameintervals = osm_enum_frameintervals,		\
+	.vidioc_g_parm = osm_g_parm,					\
+	.vidioc_s_parm = osm_g_parm,					\
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,				\
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,			\
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,			\
+	.vidioc_querybuf = vb2_ioctl_querybuf,				\
+	.vidioc_qbuf = vb2_ioctl_qbuf,					\
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,				\
+	.vidioc_expbuf = vb2_ioctl_expbuf,				\
+	.vidioc_streamon = vb2_ioctl_streamon,				\
+	.vidioc_streamoff = vb2_ioctl_streamoff
+
 static const struct v4l2_ioctl_ops osm_ioctl_ops = {
-	.vidioc_querycap = osm_querycap,
+	OSM_COMMON_IOCTLS,
 	.vidioc_enum_fmt_vid_cap = osm_enum_fmt,
 	.vidioc_g_fmt_vid_cap = osm_g_fmt,
 	.vidioc_s_fmt_vid_cap = osm_g_fmt,
 	.vidioc_try_fmt_vid_cap = osm_g_fmt,
-	.vidioc_enum_input = osm_enum_input,
-	.vidioc_g_input = osm_g_input,
-	.vidioc_s_input = osm_s_input,
-	.vidioc_enum_framesizes = osm_enum_framesizes,
-	.vidioc_enum_frameintervals = osm_enum_frameintervals,
-	.vidioc_g_parm = osm_g_parm,
-	.vidioc_s_parm = osm_g_parm,
-	.vidioc_reqbufs = vb2_ioctl_reqbufs,
-	.vidioc_create_bufs = vb2_ioctl_create_bufs,
-	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
-	.vidioc_querybuf = vb2_ioctl_querybuf,
-	.vidioc_qbuf = vb2_ioctl_qbuf,
-	.vidioc_dqbuf = vb2_ioctl_dqbuf,
-	.vidioc_expbuf = vb2_ioctl_expbuf,
-	.vidioc_streamon = vb2_ioctl_streamon,
-	.vidioc_streamoff = vb2_ioctl_streamoff,
 };
 
 static const struct v4l2_file_operations osm_fops = {
@@ -537,20 +574,59 @@ void osm_v4l2_unregister(const struct osm_v4l2_backend *be)
 }
 EXPORT_SYMBOL(osm_v4l2_unregister);
 
+static int osm_init_node(struct osm_dev *d, int idx, int nr)
+{
+	struct osm_node *n = &d->node[idx];
+	struct vb2_queue *q = &n->q;
+	int ret;
+
+	n->d = d;
+	mutex_init(&n->lock);
+	spin_lock_init(&n->qlock);
+	INIT_LIST_HEAD(&n->bufs);
+	init_waitqueue_head(&n->wq);
+
+	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	q->io_modes = VB2_MMAP | VB2_READ | VB2_USERPTR | VB2_DMABUF;
+	q->drv_priv = n;
+	q->buf_struct_size = sizeof(struct osm_buf);
+	q->ops = &osm_vb2_ops;
+	q->mem_ops = &vb2_vmalloc_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	q->min_queued_buffers = 1;
+	q->lock = &n->lock;
+	q->dev = &d->pdev->dev;
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
+	strscpy(n->vdev.name, "osm_v4l2", sizeof(n->vdev.name));
+	n->vdev.fops = &osm_fops;
+	n->vdev.ioctl_ops = &osm_ioctl_ops;
+	n->vdev.release = video_device_release_empty;
+	n->vdev.v4l2_dev = &d->v4l2;
+	n->vdev.ctrl_handler = &d->hdl;
+	n->vdev.queue = q;
+	n->vdev.lock = &n->lock;
+	n->vdev.vfl_dir = VFL_DIR_RX;
+	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_READWRITE;
+	video_set_drvdata(&n->vdev, n);
+	ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, nr);
+	if (ret)
+		return ret;
+	pr_info("osm_v4l2: /dev/video%d\n", n->vdev.num);
+	return 0;
+}
+
 static int __init osm_v4l2_init(void)
 {
 	struct osm_dev *d;
-	struct vb2_queue *q;
 	int ret;
 
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
-	mutex_init(&d->lock);
 	mutex_init(&d->be_lock);
-	spin_lock_init(&d->qlock);
-	INIT_LIST_HEAD(&d->bufs);
-	init_waitqueue_head(&d->wq);
 
 	d->pdev = platform_device_register_simple("osm_v4l2", -1, NULL, 0);
 	if (IS_ERR(d->pdev)) {
@@ -566,43 +642,14 @@ static int __init osm_v4l2_init(void)
 	if (ret)
 		goto err_ctrls;
 
-	q = &d->q;
-	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	q->io_modes = VB2_MMAP | VB2_READ | VB2_USERPTR | VB2_DMABUF;
-	q->drv_priv = d;
-	q->buf_struct_size = sizeof(struct osm_buf);
-	q->ops = &osm_vb2_ops;
-	q->mem_ops = &vb2_vmalloc_memops;
-	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	q->min_queued_buffers = 1;
-	q->lock = &d->lock;
-	q->dev = &d->pdev->dev;
-	ret = vb2_queue_init(q);
+	ret = osm_init_node(d, 0, video_nr);
 	if (ret)
-		goto err_v4l2;
-
-	strscpy(d->vdev.name, "osm_v4l2", sizeof(d->vdev.name));
-	d->vdev.fops = &osm_fops;
-	d->vdev.ioctl_ops = &osm_ioctl_ops;
-	d->vdev.release = video_device_release_empty;
-	d->vdev.v4l2_dev = &d->v4l2;
-	d->vdev.ctrl_handler = &d->hdl;
-	d->vdev.queue = q;
-	d->vdev.lock = &d->lock;
-	d->vdev.vfl_dir = VFL_DIR_RX;
-	d->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING |
-			      V4L2_CAP_READWRITE;
-	video_set_drvdata(&d->vdev, d);
-	ret = video_register_device(&d->vdev, VFL_TYPE_VIDEO, video_nr);
-	if (ret)
-		goto err_v4l2;
+		goto err_ctrls;
 	d->registered = true;
 	odev = d;
-	pr_info("osm_v4l2: /dev/video%d\n", d->vdev.num);
 	return 0;
-err_v4l2:
-	v4l2_ctrl_handler_free(&d->hdl);
 err_ctrls:
+	v4l2_ctrl_handler_free(&d->hdl);
 	v4l2_device_unregister(&d->v4l2);
 err_pdev:
 	platform_device_unregister(d->pdev);
@@ -616,7 +663,7 @@ static void __exit osm_v4l2_exit(void)
 	struct osm_dev *d = odev;
 
 	odev = NULL;
-	video_unregister_device(&d->vdev);
+	video_unregister_device(&d->node[0].vdev);
 	v4l2_ctrl_handler_free(&d->hdl);
 	v4l2_device_unregister(&d->v4l2);
 	platform_device_unregister(d->pdev);

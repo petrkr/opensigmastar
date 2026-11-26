@@ -132,12 +132,16 @@ struct vpe_port_mode {
 	u32 pixfmt, compress;
 };
 
+#define VPE_PORT_NV12		0
+
 struct pipe {
 	struct mutex lock;
-	bool up;
+	bool up;		/* sensor, VIF and the VPE channel run */
+	bool bound;		/* VIF -> VPE bound */
+	u32 ports;		/* VPE ports in use (bit per port) */
 	u32 snr;
 	struct chn_port vif, vpe;
-	bool isp_done;
+	struct mutex first_lock;
 	u32 frames;
 	struct mutex ctl_lock;	/* ctl_* below and ISP API access */
 	bool ctl_ready;		/* the 3A accepts API calls (after the bin) */
@@ -169,24 +173,11 @@ static int mi_check(const char *what, int ret)
 		goto fail;			\
 } while (0)
 
-static void pipe_down(struct pipe *p)
-{
-	int r;
-
 #define DOWN(what, call) do {			\
-	MI(r, call);				\
-	mi_check(what, r);			\
+	int _r;					\
+	MI(_r, call);				\
+	mi_check(what, _r);			\
 } while (0)
-	DOWN("VPE DisablePort", MI_VPE_DisablePort(0, 0));
-	DOWN("SYS UnBind", MI_SYS_IMPL_UnBindChnPort(&p->vif, &p->vpe));
-	DOWN("VPE StopChannel", MI_VPE_StopChannel(0));
-	DOWN("VPE DestroyChannel", MI_VPE_DestroyChannel(0));
-	DOWN("VIF DisableChnPort", MI_VIF_DisableChnPort(0, 0));
-	DOWN("VIF DisableDev", MI_VIF_DisableDev(0));
-	DOWN("SNR Disable", MI_SNR_IMPL_Disable(p->snr));
-#undef DOWN
-	p->up = false;
-}
 
 /* the "open" of the MI devices stays for the life of the module */
 static void pipe_deinit(struct pipe *p)
@@ -204,23 +195,21 @@ static void pipe_deinit(struct pipe *p)
 	p->inits = 0;
 }
 
-static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
+/* p->lock held. Sensor, VIF and the VPE channel; the first port follows. */
+static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 {
-	struct pipe *p = priv;
 	struct scratch {
 		u8 pad[256], plane[256], res[256];
 		struct vif_dev_attr dev;
 		struct vif_port_attr port;
 		struct vpe_chn_attr chn;
 		struct vpe_chn_param param;
-		struct vpe_port_mode pm;
 	} *sc;
 	u8 *pad, *plane, *res;
 	struct vif_dev_attr *dev;
 	struct vif_port_attr *port;
 	struct vpe_chn_attr *chn;
 	struct vpe_chn_param *param;
-	struct vpe_port_mode *pm;
 	u32 count = 0, i, pixfmt;
 	int idx = -1, ret;
 
@@ -234,17 +223,10 @@ static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
 	port = &sc->port;
 	chn = &sc->chn;
 	param = &sc->param;
-	pm = &sc->pm;
 
-	mutex_lock(&p->lock);
-	if (p->up) {
-		ret = -EBUSY;
-		goto unlock;
-	}
 	p->snr = sensor;
 	p->vif = (struct chn_port){ MOD_VIF, 0, 0, 0 };
 	p->vpe = (struct chn_port){ MOD_VPE, 0, 0, 0 };
-	p->isp_done = false;
 	p->frames = 0;
 	mutex_lock(&p->ctl_lock);
 	p->ctl_ready = false;
@@ -278,7 +260,7 @@ static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
 	if (idx < 0) {
 		pr_err("osm_pipe: no sensor mode for %ux%u@%u\n", width, height, fps);
 		ret = -EINVAL;
-		goto unlock;
+		goto out;
 	}
 	STEP(ret, "SNR SetRes", MI_SNR_IMPL_SetRes(p->snr, idx));
 	STEP(ret, "SNR SetFps", MI_SNR_IMPL_SetFps(p->snr, fps));
@@ -322,23 +304,102 @@ static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
 	param->level_3dnr = 1;
 	STEP(ret, "VPE SetChannelParam", MI_VPE_SetChannelParam(0, param));
 	STEP(ret, "VPE StartChannel", MI_VPE_StartChannel(0));
-
-	pm->w = width;
-	pm->h = height;
-	pm->pixfmt = PIXFMT_YUV420SP;
-	STEP(ret, "VPE SetPortMode", MI_VPE_SetPortMode(0, 0, pm));
-	STEP(ret, "VPE EnablePort", MI_VPE_EnablePort(0, 0));
-	STEP(ret, "SYS SetOutputDepth", MI_SYS_IMPL_SetChnOutputPortDepth(&p->vpe, 2, 4));
-	STEP(ret, "SYS Bind", MI_SYS_IMPL_BindChnPort2(&p->vif, &p->vpe, fps, fps,
-						       LINK_REALTIME, 0));
 	p->up = true;
 	ret = 0;
+	goto out;
+fail:
+	/* the steps above run in the order of the teardown below */
+	DOWN("VPE StopChannel", MI_VPE_StopChannel(0));
+	DOWN("VPE DestroyChannel", MI_VPE_DestroyChannel(0));
+	DOWN("VIF DisableChnPort", MI_VIF_DisableChnPort(0, 0));
+	DOWN("VIF DisableDev", MI_VIF_DisableDev(0));
+	DOWN("SNR Disable", MI_SNR_IMPL_Disable(p->snr));
+out:
+	kfree(sc);
+	return ret;
+}
+
+/* p->lock held, no VPE port in use any more */
+static void base_down(struct pipe *p)
+{
+	if (p->bound)
+		DOWN("SYS UnBind", MI_SYS_IMPL_UnBindChnPort(&p->vif, &p->vpe));
+	p->bound = false;
+	DOWN("VPE StopChannel", MI_VPE_StopChannel(0));
+	DOWN("VPE DestroyChannel", MI_VPE_DestroyChannel(0));
+	DOWN("VIF DisableChnPort", MI_VIF_DisableChnPort(0, 0));
+	DOWN("VIF DisableDev", MI_VIF_DisableDev(0));
+	DOWN("SNR Disable", MI_SNR_IMPL_Disable(p->snr));
+	p->up = false;
+}
+
+/* p->lock held, base up: enable one VPE output port */
+static int vpe_port_on(struct pipe *p, u32 port, u32 w, u32 h, u32 pixfmt, u32 fps)
+{
+	struct vpe_port_mode pm = { .w = w, .h = h, .pixfmt = pixfmt };
+	int ret;
+
+	STEP(ret, "VPE SetPortMode", MI_VPE_SetPortMode(0, port, &pm));
+	STEP(ret, "VPE EnablePort", MI_VPE_EnablePort(0, port));
+	p->ports |= BIT(port);
+	ret = 0;
+fail:
+	return ret;
+}
+
+static void vpe_port_off(struct pipe *p, u32 port)
+{
+	DOWN("VPE DisablePort", MI_VPE_DisablePort(0, port));
+	p->ports &= ~BIT(port);
+}
+
+/* p->lock held: connect the sensor to the VPE (after the first port) */
+static int vif_bind(struct pipe *p, u32 fps)
+{
+	int ret;
+
+	if (p->bound)
+		return 0;
+	STEP(ret, "SYS Bind", MI_SYS_IMPL_BindChnPort2(&p->vif, &p->vpe, fps, fps,
+						       LINK_REALTIME, 0));
+	p->bound = true;
+	ret = 0;
+fail:
+	return ret;
+}
+
+static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
+{
+	struct pipe *p = priv;
+	bool was_up;
+	int ret;
+
+	mutex_lock(&p->lock);
+	if (p->ports & BIT(VPE_PORT_NV12)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	was_up = p->up;
+	if (!was_up) {
+		ret = base_up(p, width, height, fps);
+		if (ret)
+			goto unlock;
+	}
+	ret = vpe_port_on(p, VPE_PORT_NV12, width, height, PIXFMT_YUV420SP, fps);
+	if (ret)
+		goto fail;
+	STEP(ret, "SYS SetOutputDepth", MI_SYS_IMPL_SetChnOutputPortDepth(&p->vpe, 2, 4));
+	ret = vif_bind(p, fps);
+	if (ret)
+		goto fail;
 	goto unlock;
 fail:
-	pipe_down(p);
+	if (p->ports & BIT(VPE_PORT_NV12))
+		vpe_port_off(p, VPE_PORT_NV12);
+	if (!was_up && !p->ports)
+		base_down(p);
 unlock:
 	mutex_unlock(&p->lock);
-	kfree(sc);
 	return ret;
 }
 
@@ -346,12 +407,12 @@ static void pipe_stop(void *priv)
 {
 	struct pipe *p = priv;
 
-	mutex_lock(&p->ctl_lock);
-	p->ctl_ready = false;
-	mutex_unlock(&p->ctl_lock);
 	mutex_lock(&p->lock);
-	if (p->up)
-		pipe_down(p);
+	if (p->ports & BIT(VPE_PORT_NV12)) {
+		vpe_port_off(p, VPE_PORT_NV12);
+		if (!p->ports)
+			base_down(p);
+	}
 	mutex_unlock(&p->lock);
 }
 
@@ -394,6 +455,24 @@ static int copy_plane(const u8 *bi, int plane, void *dst, u32 w, u32 rows)
 }
 
 static void ctl_replay(struct pipe *p);
+
+/* the ISP channel exists once frames flow: load the tuning bin, replay controls */
+static void pipe_first_frame(struct pipe *p)
+{
+	if (p->ctl_ready)
+		return;
+	mutex_lock(&p->first_lock);
+	if (!p->ctl_ready) {
+		if (isp_bin[0]) {
+			int r = osm_isp_load_bin(0, isp_bin);
+
+			if (r)
+				pr_warn("osm_pipe: ISP bin %s: %d\n", isp_bin, r);
+		}
+		ctl_replay(p);
+	}
+	mutex_unlock(&p->first_lock);
+}
 
 static int pipe_read_frame(void *priv, void *dst, u32 size, u64 *ts_ns)
 {
@@ -440,15 +519,10 @@ static int pipe_read_frame(void *priv, void *dst, u32 size, u64 *ts_ns)
 		MI(r, mi_sys_ChnOutputPortPutBuf(handle));
 	}
 	*ts_ns = 0;
-	if (!ret && !p->frames++ && isp_bin[0]) {
-		/* the ISP channel exists once frames flow */
-		int r = osm_isp_load_bin(0, isp_bin);
-
-		if (r)
-			pr_warn("osm_pipe: ISP bin %s: %d\n", isp_bin, r);
+	if (!ret) {
+		p->frames++;
+		pipe_first_frame(p);
 	}
-	if (!ret && p->frames && !p->ctl_ready)
-		ctl_replay(p);
 out:
 	kfree(info);
 	return ret;
@@ -649,6 +723,7 @@ static int __init osm_pipe_init(void)
 {
 	mutex_init(&pipe_state.lock);
 	mutex_init(&pipe_state.ctl_lock);
+	mutex_init(&pipe_state.first_lock);
 	be = pipe_be;
 	be.owner = THIS_MODULE;
 	return osm_v4l2_register(&be);

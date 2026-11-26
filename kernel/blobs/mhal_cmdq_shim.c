@@ -27,6 +27,8 @@ module_param(ntrace, int, 0644);
 
 static int arrlog = -1;			/* engine id whose Multi arrays are dumped (-1 none) */
 module_param(arrlog, int, 0644);
+static int idonly = -1;			/* log only this engine id (-1 all) */
+module_param(idonly, int, 0644);
 static int arrmin;			/* dump only arrays with at least this many entries */
 module_param(arrmin, int, 0644);
 
@@ -126,12 +128,12 @@ static long tramp(int w, long a, long b, long c, long d, long e, long f)
 	atomic_inc(&if_cnt[id][w]);
 	if (w == 7 || w == 9)
 		atomic_add(b ? (int)c : 0, &if_sum[id][w]);
-	if (atomic_inc_return(&if_log[id][w]) <= ntrace) {
+	if (atomic_inc_return(&if_log[id][w]) <= ntrace && (idonly < 0 || id == idonly)) {
 		long r = ((fn6)ifc[id].orig[w])(a, b, c, d, e, f);
 
-		if (id == arrlog && (w == 7 || w == 9) && b && c >= arrmin && c > 0 && c <= 128) {
+		if (id == arrlog && (w == 7 || w == 9) && b && c >= arrmin && c > 0 && c <= 256) {
 			/* only the entries that differ from the previous array of the same size (slots by size) */
-			static u32 prev[8][128][2];
+			static u32 prev[8][256][2];
 			static int prev_n[8];
 			u32 *p = (u32 *)b;
 			int i, sl = c == 1 ? 0 : c == 2 ? 1 : c == 3 ? 2 : c == 7 ? 3 : c == 113 ? 4 : c == 121 ? 5 : 6;

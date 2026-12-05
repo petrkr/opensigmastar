@@ -17,7 +17,7 @@
  *
  * Only the verified configurations are supported: ISP output 3840x2160, port 0
  * 1920x1080 NV12 (optionally with port 1 1920x1080 YUYV for JPEG snapshots), or
- * port 2 alone 1920x1080 YUYV (V4L2 MJPEG). Everything else warns and returns 0
+ * port 2 1920x1080 YUYV (V4L2 MJPEG), alone or with port 0. Everything else warns and returns 0
  * (MHAL boolean failure; success is 1). Mirror/flip/rotation are not used.
  *
  * Part of the proprietary-tainted mhal module: no GPL-only kernel symbols.
@@ -188,6 +188,32 @@ static const struct scl_reg prog1c[] = {
 	{ 0x1218d8, 0x0000, 0xffff }, { 0x1218da, 0x0000, 0xffff }, { 0x1218dc, 0x0000, 0xffff },
 	{ 0x1218de, 0x0000, 0xffff }, { 0x121566, 0x0015, 0x0004 },
 };
+
+/*
+ * Port 0 + port 2 (NV12 + V4L2 MJPEG), measured with the vendor code: 121 regs, equal to prog1
+ * with the port 2 part of prog1c (0x121402, entries 66..92: DMA 0x1214, crop 0x1219 3x, HVSP 0x1212),
+ * the enable masks of 0x1215a6 / 0x1218cc / 0x121566 merged, and the port 2 DMA/line block of
+ * prog1c (entries 93..98, 100, 101) appended, like the port 1 block of prog1b.
+ */
+#define PROG02_N	(ARRAY_SIZE(prog1) + 8)
+
+static void build_prog02(struct scl_reg *p)
+{
+	static const u8 merge[] = { 99, 103, 112 };	/* 0x1215a6, 0x1218cc, 0x121566 */
+	int i;
+
+	memcpy(p, prog1, sizeof(prog1));
+	p[3] = prog1c[3];
+	for (i = 66; i <= 92; i++)
+		p[i] = prog1c[i];
+	for (i = 0; i < ARRAY_SIZE(merge); i++) {
+		p[merge[i]].val |= prog1c[merge[i]].val;
+		p[merge[i]].mask |= prog1c[merge[i]].mask;
+	}
+	memcpy(p + ARRAY_SIZE(prog1), prog1c + 93, 6 * sizeof(*p));
+	p[ARRAY_SIZE(prog1) + 6] = prog1c[100];
+	p[ARRAY_SIZE(prog1) + 7] = prog1c[101];
+}
 
 /* Per-port DMA fire bit 0x40 of 0x121302/308/402 and request flag 0x1211b6 for the ports enabled
  * in this frame (vendor HalSclHwRegFlip): Process builds them, only the IRQ pulse tail is used. */
@@ -388,7 +414,7 @@ EXPORT_SYMBOL(MHalVpeSclPortMirrorFlipConfig);
  * (0xf00 x 0x870 in the template) or the port output size (0x780 x 0x438). Scale ratio =
  * in << 18 / out [A: only the 2:1 case is verified], 24 bit in two registers (+0x2 = low,
  * +0x4 = high byte), horizontal at 0x1210/1211 + 0x02, vertical at + 0x06. */
-static void fix_sizes(struct scl_reg *p, int n, bool port1)
+static void fix_sizes(struct scl_reg *p, int n, u16 pmask)
 {
 	u32 rh = ((u32)c.in_w << 18) / c.out_w, rv = ((u32)c.in_h << 18) / c.out_h;
 	int i;
@@ -400,12 +426,13 @@ static void fix_sizes(struct scl_reg *p, int n, bool port1)
 		switch (a) {
 		case 0x121902: case 0x121908: case 0x121040: case 0x121912: case 0x121918: case 0x121140:
 		case 0x121240: case 0x121932: case 0x121938: case 0x121434: case 0x1213c4: case 0x121144:
-		case 0x121044: case 0x121334: case 0x1215a8: case 0x1215b4: case 0x1215b0:
+		case 0x121044: case 0x121334: case 0x1215a8: case 0x1215b4: case 0x1215b0: case 0x121244:
+		case 0x1215e2:
 			wreg = true;
 			break;
 		case 0x121904: case 0x12190c: case 0x121042: case 0x121914: case 0x12191c: case 0x121142:
 		case 0x121242: case 0x121934: case 0x12193c: case 0x121436: case 0x1213c6: case 0x121146:
-		case 0x121046: case 0x121336:
+		case 0x121046: case 0x121336: case 0x121246:
 			hreg = true;
 			break;
 		case 0x121002: p[i].val = rh; break;
@@ -413,10 +440,11 @@ static void fix_sizes(struct scl_reg *p, int n, bool port1)
 		case 0x121006: p[i].val = rv; break;
 		case 0x121008: p[i].val = rv >> 16; break;
 		case 0x121102: case 0x121104: case 0x121106: case 0x121108:
-			if (port1) {	/* same scale as port 0: both ports are 1920x1080 */
-				u32 r = a == 0x121102 || a == 0x121104 ? rh : rv;
+		case 0x121202: case 0x121204: case 0x121206: case 0x121208:
+			if (pmask & BIT((a >> 8) & 3)) {	/* same scale as port 0: all ports are 1920x1080 */
+				u32 r = (a & 0xff) <= 0x04 ? rh : rv;
 
-				p[i].val = (a == 0x121104 || a == 0x121108) ? r >> 16 : r;
+				p[i].val = (a & 0xff) == 0x04 || (a & 0xff) == 0x08 ? r >> 16 : r;
 			}
 			break;
 		}
@@ -432,19 +460,20 @@ static void fix_sizes(struct scl_reg *p, int n, bool port1)
 int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 {
 	static const u32 fire[3] = { 0x121302, 0x121308, 0x121402 };
-	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[ARRAY_SIZE(prog1b)], p2[ARRAY_SIZE(prog2) + 3];
+	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[max(ARRAY_SIZE(prog1b), PROG02_N)], p2[ARRAY_SIZE(prog2) + 3];
 	const u8 *en = (const u8 *)buf + 0x68;	/* enable byte of entry i at + 0x70 * i */
 	const struct scl_reg *src = prog1;
 	int n1 = ARRAY_SIZE(prog1), n2 = 0;
 	u32 y1 = buf[0x70 / 4] >> 3, y2 = buf[0xe0 / 4] >> 3;
 	u32 y = buf[0] >> 3, uv = buf[2] >> 3;
-	bool port2 = en[0xe0] && !en[0] && !en[0x70];
+	bool port2 = en[0xe0] && !en[0] && !en[0x70], port02 = en[0xe0] && en[0] && !en[0x70];
 	int i;
 
-	if (en[0xe0] && !port2)
-		return unsupported("port 2 together with port 0/1");
+	if (en[0xe0] && !port2 && !port02)
+		return unsupported("port 2 together with port 1");
 	if (port2 ? !(c.in_ok && c.p2_dma && c.p2_size) :
-		    !(c.in_ok && c.crop_ok && c.size_ok && c.dma_ok))
+		    !(c.in_ok && c.crop_ok && c.size_ok && c.dma_ok) ||
+		    (port02 && !(c.p2_dma && c.p2_size)))
 		return unsupported("a configuration other than the verified one");
 	c.frame++;
 	w16m(0x1210b0, 0, 1);		/* direct writes of the frame bookkeeping, as the vendor Process */
@@ -453,6 +482,9 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 	if (port2) {
 		src = prog1c;
 		n1 = ARRAY_SIZE(prog1c);
+	} else if (port02) {
+		src = NULL;
+		n1 = PROG02_N;
 	} else if (en[0x70]) {		/* second port enabled in this frame */
 		if (!(c.p1_dma && c.p1_size))
 			return unsupported("port 1 without its configuration");
@@ -461,9 +493,13 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 	}
 	if (sclown_log && src == prog1b && sclown_log-- > 0)
 		pr_info("scl: frame %u port1 y %#x uv1 %#x\n", c.frame, buf[0x70 / 4], buf[0x78 / 4]);
-	memcpy(p1, src, n1 * sizeof(p1[0]));
+	if (src)
+		memcpy(p1, src, n1 * sizeof(p1[0]));
+	else
+		build_prog02(p1);
+	c.pmask = port2 ? 4 : port02 ? 5 : src == prog1b ? 3 : 1;
 	if (!port2)
-		fix_sizes(p1, n1, src == prog1b);
+		fix_sizes(p1, n1, c.pmask);
 	for (i = 0; i < ARRAY_SIZE(p0); i++)
 		if (p0[i].addr == 0x1210b4)
 			p0[i].val = c.frame;
@@ -483,7 +519,6 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 		case 0x121422: p1[i].val = (y2 + 2) >> 16; break;
 		}
 	}
-	c.pmask = port2 ? 4 : src == prog1b ? 3 : 1;
 	for (i = 0; i < 3; i++) {	/* fire bit of the enabled ports, as vendor HalSclHwRegFlip */
 		bool on = c.pmask & BIT(i);
 

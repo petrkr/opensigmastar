@@ -72,7 +72,7 @@ Which implementation exists for each part of the camera stack; the
 | CMDQ engines | `mhal` | - | `CMDQ=own` (`osm_cmdq`) | vendor |
 | SCL scaler | `mhal` | - | `SCL=own` (partial, see below) | own |
 | ISP, IQ, AE/AWB | `mhal`, `mi_vpe` | - | - (`osm_isp` only loads the tuning bin) | vendor |
-| JPE (JPEG encoder) | `mhal`, `mi_venc` | - | - | vendor |
+| JPE (JPEG encoder) | `mhal`, `mi_venc` | - | `JPE=own` (YUYV, any size mi_venc accepts) | vendor |
 | VENC (H.264) | `mhal`, `mi_venc`, `chagall.bin` | - | - | vendor |
 | `MI_*` layer | `mi_sys`, `mi_sensor`, `mi_vif`, `mi_vpe`, `mi_venc` | - | - | vendor |
 | 4.9 ABI for the blobs | - | - | `osm_compat`, `osm_sstar` | own |
@@ -91,14 +91,14 @@ that option on the camera.
 
 | Module (blob size) | Purpose | Status | Current use |
 |---|---|---|---|
-| `mhal` (1.69 MB) | All hardware drivers: CSI/VIF, ISP + IQ + AE/AWB, scaler, LDC, DIP, GOP, JPE and VENC host, CMDQ, display, audio, sensor registry | Loaded as-is by default; partly replaced via relink cuts (the code stays inside `mhal.ko`): CMDQ (`CMDQ=own`, passes), VIF + CSI (`VIF=own`, passes, 4-lane CSI only), SCL (`SCL=own`, partial: 4K input only, outputs any even size from 1:1 to 6:1 down-scale per axis (1:1 only in both axes); ports 0, 1 and 2 alone, port 0 + port 1 and port 0 + port 2, NV12 or YUYV, pass; port 1 + port 2 does not; default), JPE (`JPE=shim`, logging shim only, no own implementation committed) | Every stage; ISP, AE/AWB, VENC and JPE stay vendor |
+| `mhal` (1.69 MB) | All hardware drivers: CSI/VIF, ISP + IQ + AE/AWB, scaler, LDC, DIP, GOP, JPE and VENC host, CMDQ, display, audio, sensor registry | Loaded as-is by default; partly replaced via relink cuts (the code stays inside `mhal.ko`): CMDQ (`CMDQ=own`, passes), VIF + CSI (`VIF=own`, passes, 4-lane CSI only), SCL (`SCL=own`, partial: 4K input only, outputs any even size from 1:1 to 6:1 down-scale per axis (1:1 only in both axes); ports 0, 1 and 2 alone, port 0 + port 1 and port 0 + port 2, NV12 or YUYV, pass; port 1 + port 2 does not; default), JPE (`JPE=own`, passes, YUYV, any size mi_venc accepts (width multiple of 8, even height, up to 3840x2176); `JPE=shim` logging shim) | Every stage; ISP, AE/AWB, VENC and JPE stay vendor |
 | `mi_common` (11 KB) | `MI_DEVICE_*` register helper, char device/proc glue | Loaded as-is | Dependency of all `mi_*` |
 | `mi_sys` (479 KB) | Buffer pools, port binding, PTS/FRC, CMDQ service | Loaded as-is | Used by `osm_pipe` (`MI_SYS_*`) and by userspace via ioctl |
 | `mi_sensor` (30 KB) | `MI_SNR_*` over the `MHal_SNR_*` sensor layer | Loaded as-is | Used by `osm_pipe` (`MI_SNR_*`); dependency of `mi_vif`/`mi_vpe` |
 | `sensor_imx415_mipi` (31 KB) | IMX415 plug-in: init tables, gain/shutter, modes | Fully replaced by the mainline `imx415` driver through `osm_snr_v4l2` with `SENSOR=mainline` (3840x2160@20 linear only; passes; default). Vendor module with `SENSOR=vendor` | Registers into the `mhal` sensor registry |
 | `mi_vif` (76 KB) | `MI_VIF_*` over the VIF/CSI hardware | Loaded as-is; its `MHal_VIF_*` backend can be replaced inside `mhal` (`VIF=own`) | Used by `osm_pipe` (`MI_VIF_*`) |
 | `mi_vpe` (215 KB) | ISP and scaler channel management, `MI_VPE_*IspApiData` | Loaded as-is; scaler backend partly replaceable (`SCL=own`) | Used by `osm_pipe` (`MI_VPE_*`); ISP entry point for the tuning bin |
-| `mi_venc` (217 KB) | H.264/H.265/JPEG channels, rate control, stream ring | Loaded as-is; JPE backend only wrapped by a logging shim (`JPE=shim`) | Not used by `osm_pipe`; loaded by userspace MI applications; needs `chagall.bin` |
+| `mi_venc` (217 KB) | H.264/H.265/JPEG channels, rate control, stream ring | Loaded as-is; JPE backend vendor, or own (`JPE=own`) / logging shim (`JPE=shim`) | Not used by `osm_pipe`; loaded by userspace MI applications; needs `chagall.bin` |
 | `mi_rgn` (96 KB) | OSD / cover regions (GOP) | Loaded as-is | Not used by the pipeline; loaded only because `mi_vpe` depends on it |
 | `mi_ldc` (620 KB) | Lens distortion correction, DIS, stitching | Loaded as-is | Not used by the pipeline; loaded only because `mi_vpe` depends on it |
 | `mi_divp` (64 KB) | DIP scaler / format conversion | Not loaded: unused by the stream (stream tested without it) | Built only; load it before `mi_vif` if a DIVP feature is needed |

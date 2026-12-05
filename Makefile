@@ -17,7 +17,7 @@ VIF ?= vendor
 # mhal SCL (scaler behind MHalVpe*Scl*): vendor, shim (forwards and logs) or own
 # (kernel/blobs/mhal_scl_own.c), see scripts/relink.py --scl
 SCL ?= own
-# mhal JPE (JPEG encoder behind MHAL_JPE_*): vendor or shim (forwards and logs), see scripts/relink.py --jpe
+# mhal JPE (JPEG encoder behind MHAL_JPE_*): vendor, shim (forwards and logs) or own (kernel/blobs/mhal_jpe_own.c), see scripts/relink.py --jpe
 JPE ?= vendor
 
 # Kernel source and build tree for the board DTS (dtc from the build tree)

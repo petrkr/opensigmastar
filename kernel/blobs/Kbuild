@@ -31,7 +31,10 @@ ifeq ($(OSM_SCL),own)
 mhal-y += mhal_scl_own.o
 endif
 
-# mhal JPE shim (make JPE=shim, scripts/relink.py --jpe)
+# mhal JPE shim / own implementation (make JPE=shim|own, scripts/relink.py --jpe)
 ifeq ($(OSM_JPE),shim)
 mhal-y += mhal_jpe_shim.o
+endif
+ifeq ($(OSM_JPE),own)
+mhal-y += mhal_jpe_own.o
 endif

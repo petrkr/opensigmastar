@@ -346,11 +346,12 @@ def main():
                     'code gets the aliases __vendor_<name>, kernel/blobs/'
                     'mhal_vif_shim.c defines them and forwards; own: undefined, '
                     'kernel/blobs/mhal_vif_own.c implements them')
-    ap.add_argument('--jpe', choices=('vendor', 'shim'), default='vendor',
+    ap.add_argument('--jpe', choices=('vendor', 'shim', 'own'), default='vendor',
                     help='mhal only: keep the blob JPE implementation (vendor); '
                     'shim: the JPE_CUT entry points become undefined and the blob '
                     'code gets the aliases __vendor_<name>, kernel/blobs/'
-                    'mhal_jpe_shim.c defines them and forwards')
+                    'mhal_jpe_shim.c defines them and forwards; own: undefined, '
+                    'kernel/blobs/mhal_jpe_own.c implements them')
     ap.add_argument('--objcopy', default=os.environ.get('CROSS_COMPILE', '') + 'objcopy')
     a = ap.parse_args()
 
@@ -424,6 +425,10 @@ def main():
     pats = []
     if a.name == 'mhal' and a.vif == 'own':
         pats += [(b'sstar,vif\0', b'osm,novif\0'), (b'sstar,csi\0', b'osm,nocsi\0')]
+    if a.name == 'mhal' and a.jpe == 'own':
+        # the blob's JPE platform driver must not bind (mhal_jpe_own.c drives the
+        # hardware), same length as the original
+        pats += [(b'sstar,cedric-jpe\0', b'osm,nojpe-nobind\0')]
     if pats:
         # the blob drivers of the vif and csi nodes must not bind: mhal_vif_own.c
         # drives the hardware. The compatible strings in the match tables (char

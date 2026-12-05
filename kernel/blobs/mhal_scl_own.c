@@ -15,10 +15,11 @@
  *    word into the types mi_vpe's ISR expects (1 = 0x10, 2 = 0x04, 8 = 0x8000)
  *  - the QP histogram counter read.
  *
- * Only the verified configurations are supported: ISP output 3840x2160, port 0
- * 1920x1080 NV12 (optionally with port 1 1920x1080 YUYV for JPEG snapshots), or
- * port 2 1920x1080 YUYV (V4L2 MJPEG), alone or with port 0. Everything else warns and returns 0
- * (MHAL boolean failure; success is 1). Mirror/flip/rotation are not used.
+ * Only the verified configurations are supported: ISP output 3840x2160, ports
+ * 1920x1080 NV12 or YUYV, port sets 0, 1, 2, 0 + 1 and 0 + 2 (Divinus JPEG
+ * snapshot = port 1 YUYV, V4L2 H.264 node = port 1 NV12, V4L2 MJPEG node = port 2
+ * YUYV). Everything else warns and returns 0 (MHAL boolean failure; success is 1).
+ * Mirror/flip/rotation are not used.
  *
  * Part of the proprietary-tainted mhal module: no GPL-only kernel symbols.
  */
@@ -46,12 +47,69 @@ static void __iomem *rp(u32 a)
 static u16 r16(u32 a) { return readw(rp(a)); }
 static void w16m(u32 a, u16 v, u16 m) { writew((readw(rp(a)) & ~m) | (v & m), rp(a)); }
 
-#define SCL_IRQ_MASK	0x121810
-#define SCL_IRQ_CLEAR	0x121820
-#define SCL_IRQ_FLAG	0x121826
-#define SCL_IRQ_BITS	0x8014		/* types 0x10, 0x04, 0x8000 */
-#define SCL_EV_TRIG0	0x18		/* logical CMDQ event SC_TRIG0 */
-#define SCL_QP_HIST	0x1210a4
+/*
+ * Register map (vendor notation bank << 8 | byte offset, p = port 0..2). Names are ours; meaning
+ * from the measured programs and the vendor code, [A] where only the correlation is known.
+ */
+/* 0x1210/11/12: HVSP scaler of port p */
+#define HVSP(p, r)		(0x121000 + 0x100 * (p) + (r))
+#define  HVSP_HFAC_LO		0x02	/* H scale factor in << 18 / out, 24 bit: bits 15..0 */
+#define  HVSP_HFAC_HI		0x04	/* bits 23..16 */
+#define  HVSP_VFAC_LO		0x06
+#define  HVSP_VFAC_HI		0x08
+#define  HVSP_HSCALE		0x10	/* bit 8 H scaling enable, low bits mode [A] */
+#define  HVSP_VSCALE		0x14	/* bit 8 V scaling enable */
+#define  HVSP_FILTER		0x16	/* Y/C H/V filter mode (0x4343 NV12 path) */
+#define  HVSP_DITHER		0x18	/* dither / coring enables */
+#define  HVSP_IN_W		0x40
+#define  HVSP_IN_H		0x42
+#define  HVSP_OUT_W		0x44
+#define  HVSP_OUT_H		0x46
+#define  HVSP_HITCNT		0xa4	/* 32 bit output counter (MHAL QP histogram) */
+/* 0x1213/14: DMA write channel of port p (port 1 shares the bank of port 0 at + 0x90) */
+#define DMA_CH(p)		((p) == 2 ? 0x121400 : 0x121300 + 0x90 * (p))
+#define  DMA_Y			0x10	/* Y base >> 3, 32 bit */
+#define  DMA_C			0x20	/* C base >> 3 (YUYV: Y + 2) */
+#define  DMA_RING		0x30	/* bits 4..3 ring buffer max index (0: single buffer) */
+#define  DMA_W			0x34
+#define  DMA_H			0x36
+#define  DMA_FMT		0x3c	/* bit 3 422 -> 420 (NV12), bit 2 set */
+#define DMA_CTRL(p)		((p) == 2 ? 0x121402 : 0x121302 + 6 * (p))
+#define  DMA_CTRL_EN		0x8000
+#define  DMA_CTRL_YUYV		0x4000	/* 422 packed */
+#define  DMA_CTRL_FIRE		0x0040	/* write this frame [A: from the vendor flip program] */
+#define DMA_V(p)		(0x122570 + 0x20 * (p))	/* V base for 3-plane formats, 0 here */
+#define DMA_LINE_Y(p)		((p) == 0 ? 0x1215a8 : (p) == 1 ? 0x1215b0 : 0x1215e2)	/* [A] line size */
+#define DMA_LINE_C(p)		((p) == 0 ? 0x1215b4 : (p) == 1 ? 0x1215bc : 0x1215e6)	/* [A], 0 for YUYV */
+#define DMA_PORT_MASK		0x1215a6	/* [A] port bits 0x01, 0x10, 0x80, written 0 */
+#define DMA_PORT_EN		0x121566	/* [A] bit p = port enabled, bit 0 and 4 always set */
+/* 0x1219: crop windows; window w at + 0x10 * w, the port uses window 0, 1 resp. 3 */
+#define CROP(p, r)		(0x121900 + ((p) == 2 ? 0x30 : 0x10 * (p)) + (r))
+#define  CROP_EN		0x00	/* bit 0 */
+#define  CROP_IN_W		0x02
+#define  CROP_IN_H		0x04
+#define  CROP_X			0x06
+#define  CROP_W			0x08
+#define  CROP_Y			0x0a
+#define  CROP_H			0x0c
+/* 0x1218: SC top: IRQ, CMDQ handshake */
+#define SCL_HS_FORCE		0x121804	/* handshake force bits */
+#define SCL_PORT_MASK		0x1218cc	/* [A] nibble per port, written 0 */
+#define SCL_IRQ_MASK		0x121810
+#define SCL_IRQ_CLEAR		0x121820
+#define SCL_IRQ_FLAG		0x121826
+#define SCL_IRQ_FLAG_HI		0x121828
+#define SCL_IRQ_BITS		0x8014	/* types 0x10, 0x04, 0x8000 */
+#define SCL_CMDQ_IRQ_MASK	0x121838	/* [A] */
+#define SCL_CMDQ_IRQ_CLEAR	0x12183c
+#define SCL_EV_TRIG0		0x18	/* logical CMDQ event SC_TRIG0 */
+/* software state shared by the vendor driver and the CMDQ program, no hardware consumer */
+#define SW_STATE		0x1210b0	/* bit 0 CMDQ idle, bit 1 blanking */
+#define SW_FRAME_A		0x1210b4	/* frame number before the wait */
+#define SW_FRAME_B		0x1210b6	/* frame number after the wait */
+#define SW_FRAME		0x1210ba	/* frame number, written directly */
+#define SW_PORT_REQ		0x1211b4	/* enabled ports of the frame */
+#define SW_PORT_PEND		0x1211b6	/* per port request pending */
 
 /* register program for 3840x2160 -> 1920x1080 NV12 (see KNOWHOW), the addresses
  * 0x121310/12 (Y) and 0x121320/22 (UV) are patched per frame, 0x1210b4/b6 hold the frame number */
@@ -189,30 +247,107 @@ static const struct scl_reg prog1c[] = {
 	{ 0x1218de, 0x0000, 0xffff }, { 0x121566, 0x0015, 0x0004 },
 };
 
+static struct {
+	bool created;
+	u32 frame;
+	bool in_ok, crop_ok;
+	bool dma[3], size[3], nv12[3];	/* per port: DmaPortConfig / PortSizeConfig done, format */
+	u16 pmask;		/* ports enabled in the current frame */
+	u16 in_w, in_h, out_w, out_h;
+	bool warned;
+} c;
+
 /*
- * Port 0 + port 2 (NV12 + V4L2 MJPEG), measured with the vendor code: 121 regs, equal to prog1
- * with the port 2 part of prog1c (0x121402, entries 66..92: DMA 0x1214, crop 0x1219 3x, HVSP 0x1212),
- * the enable masks of 0x1215a6 / 0x1218cc / 0x121566 merged, and the port 2 DMA/line block of
- * prog1c (entries 93..98, 100, 101) appended, like the port 1 block of prog1b.
+ * The per-frame program of any port set, composed like the vendor RegFlip output (all measured
+ * programs above are reproduced exactly, see KNOWHOW): entries 0..92 hold one section per port,
+ * taken from a template where the port is on or off, entries 93..112 the DMA block of the first
+ * enabled port and the common tail, then the DMA blocks of the other enabled ports.
+ * Port sections (template entries): port 0 16..38, port 1 39..65, port 2 66..92 (crop window,
+ * HVSP, DMA size, format) plus DMA_CTRL at 1..3; the format bits are set per port. With port 1
+ * on, the port 2 section holds the values the vendor writes then (prog1b, HVSP 2 programmed
+ * 1920x1080 -> 3840x2160 although port 2 is off); port 1 + port 2 is not measured.
  */
-#define PROG02_N	(ARRAY_SIZE(prog1) + 8)
+#define PROG_MAX	(ARRAY_SIZE(prog1) + 2 * 8)
+#define PROG_HDR	93		/* entries before the first DMA block */
 
-static void build_prog02(struct scl_reg *p)
+static struct scl_reg *find(struct scl_reg *p, int n, u32 addr)
 {
-	static const u8 merge[] = { 99, 103, 112 };	/* 0x1215a6, 0x1218cc, 0x121566 */
-	int i;
+	while (n--)
+		if ((p++)->addr == addr)
+			return p - 1;
+	return NULL;
+}
 
-	memcpy(p, prog1, sizeof(prog1));
-	p[3] = prog1c[3];
-	for (i = 66; i <= 92; i++)
-		p[i] = prog1c[i];
-	for (i = 0; i < ARRAY_SIZE(merge); i++) {
-		p[merge[i]].val |= prog1c[merge[i]].val;
-		p[merge[i]].mask |= prog1c[merge[i]].mask;
+static void copy_range(struct scl_reg *p, const struct scl_reg *src, int from, int to)
+{
+	memcpy(p + from, src + from, (to - from + 1) * sizeof(*p));
+}
+
+/* DMA block of a port: Y, C (NV12) or Y + 2 (YUYV) and V, in 8 byte units */
+static int dma_block(struct scl_reg *p, int i, int port, u32 y, u32 uv, bool nv12)
+{
+	u32 ch = DMA_CH(port), a2 = nv12 ? uv : y + 2;
+
+	p[i++] = (struct scl_reg){ ch + DMA_Y, y, 0xffff };
+	p[i++] = (struct scl_reg){ ch + DMA_Y + 2, y >> 16, 0xffff };
+	p[i++] = (struct scl_reg){ ch + DMA_C, a2, 0xffff };
+	p[i++] = (struct scl_reg){ ch + DMA_C + 2, a2 >> 16, 0xffff };
+	p[i++] = (struct scl_reg){ DMA_V(port), 0, 0xffff };
+	p[i++] = (struct scl_reg){ DMA_V(port) + 2, 0, 0xffff };
+	return i;
+}
+
+/* pmask: enabled ports, nv12: per port NV12 (else YUYV), y/uv: addresses >> 3; returns the count */
+static int build_prog(struct scl_reg *p, u16 pmask, const bool *nv12, const u32 *y, const u32 *uv)
+{
+	struct scl_reg *r;
+	u16 a6 = 0, cc = 0;
+	int n, port, first = -1;
+
+	memcpy(p, prog1, sizeof(prog1));	/* port 0 on (NV12), ports 1 and 2 off */
+	if (!(pmask & 1))
+		copy_range(p, prog1c, 16, 38);
+	if (pmask & 2)
+		copy_range(p, prog1b, 39, 92);
+	if (pmask & 4) {
+		p[3] = prog1c[3];
+		copy_range(p, prog1c, 66, 92);
 	}
-	memcpy(p + ARRAY_SIZE(prog1), prog1c + 93, 6 * sizeof(*p));
-	p[ARRAY_SIZE(prog1) + 6] = prog1c[100];
-	p[ARRAY_SIZE(prog1) + 7] = prog1c[101];
+	for (port = 0; port < 3; port++) {
+		struct scl_reg *r;
+
+		if (!(pmask & BIT(port)))
+			continue;
+		r = find(p, PROG_HDR, DMA_CTRL(port));
+		r->val = (r->val & ~DMA_CTRL_YUYV) | (nv12[port] ? 0 : DMA_CTRL_YUYV);
+		find(p, PROG_HDR, DMA_CH(port) + DMA_FMT)->val = nv12[port] ? 0x000c : 0x0004;
+		r = find(p, PROG_HDR, CROP(port, CROP_EN));
+		r->val = (r->val & ~1) | nv12[port];	/* the vendor crops the NV12 ports only */
+		a6 |= (u16[]){ 0x01, 0x10, 0x80 }[port];
+		cc |= 0xf << 4 * port;
+	}
+	find(p, ARRAY_SIZE(prog1), DMA_PORT_MASK)->mask = a6;
+	find(p, ARRAY_SIZE(prog1), SCL_PORT_MASK)->mask = cc;
+	r = find(p, ARRAY_SIZE(prog1), DMA_PORT_EN);
+	r->val = 0x11 | pmask;
+	r->mask = pmask;
+	n = ARRAY_SIZE(prog1);
+	for (port = 0; port < 3; port++) {
+		int at;
+
+		if (!(pmask & BIT(port)))
+			continue;
+		at = dma_block(p, first < 0 ? PROG_HDR : n, port, y[port], uv[port], nv12[port]);
+		if (first < 0)
+			at++;	/* DMA_PORT_MASK */
+		p[at++] = (struct scl_reg){ DMA_LINE_Y(port), c.out_w, 0xffff };
+		p[at++] = (struct scl_reg){ DMA_LINE_C(port), nv12[port] ? c.out_w : 0, 0xffff };
+		if (first < 0)
+			first = port;
+		else
+			n = at;
+	}
+	return n;
 }
 
 /* Per-port DMA fire bit 0x40 of 0x121302/308/402 and request flag 0x1211b6 for the ports enabled
@@ -235,15 +370,6 @@ static const struct scl_reg prog5[] = {
 	{ 0x1211b4, 0x0001, 0x000f }, { 0x1211b6, 0x0000, 0x0001 }, { 0x1210b2, 0x0002, 0x0002 },
 };
 
-static struct {
-	bool created;
-	u32 frame;
-	bool in_ok, crop_ok, size_ok, dma_ok;
-	bool p1_dma, p1_size, p2_dma, p2_size;
-	u16 pmask;		/* ports enabled in the current frame */
-	u16 in_w, in_h, out_w, out_h;
-	bool warned;
-} c;
 
 typedef long (*cq_chk_t)(void *, long);
 typedef long (*cq_multi_t)(void *, const void *, long);
@@ -322,12 +448,12 @@ int MHalVpeSclCheckIrq(const u32 *h)
 		ret |= 1;
 	if (pend & 0x04) {
 		ret |= 2;
-		w16m(0x1211b4, 0, 0xf);	/* port 1 request flag, set by the frame program */
+		w16m(SW_PORT_REQ, 0, 0xf);	/* set by the frame program */
 	}
 	if (pend & 0x8000)
 		ret |= 8;
-	if (sclown_log && (r16(0x121828) & 0x180) && lg++ < 20)
-		pr_info("scl: irq pend %#x hi %#x ret %d\n", pend, r16(0x121828), ret);
+	if (sclown_log && (r16(SCL_IRQ_FLAG_HI) & 0x180) && lg++ < 20)
+		pr_info("scl: irq pend %#x hi %#x ret %d\n", pend, r16(SCL_IRQ_FLAG_HI), ret);
 	if (pend) {
 		w16m(SCL_IRQ_CLEAR, pend, pend);
 		w16m(SCL_IRQ_CLEAR, 0, pend);
@@ -360,12 +486,9 @@ int MHalVpeSclPortSizeConfig(void *ctx, const u32 *cfg)
 {
 	if (cfg[1] != 0x04380780)
 		return unsupported("port size other than 1920x1080");
-	if (cfg[0] == 1)
-		c.p1_size = true;
-	else if (cfg[0] == 2)
-		c.p2_size = true;
-	else
-		c.size_ok = true;
+	if (cfg[0] > 2)
+		return unsupported("port other than 0..2");
+	c.size[cfg[0]] = true;
 	c.out_w = cfg[1] & 0xffff;
 	c.out_h = cfg[1] >> 16;
 	return 1;
@@ -374,14 +497,11 @@ EXPORT_SYMBOL(MHalVpeSclPortSizeConfig);
 
 int MHalVpeSclDmaPortConfig(void *ctx, const u32 *cfg)
 {
-	if (cfg[0] == 0 && cfg[1] == 0xb)
-		c.dma_ok = true;
-	else if (cfg[0] == 1 && cfg[1] == 0)
-		c.p1_dma = true;
-	else if (cfg[0] == 2 && cfg[1] == 0)
-		c.p2_dma = true;
-	else
-		return unsupported("DMA port other than port 0 NV12 / port 1, 2 YUYV");
+	/* cfg word 1 = format: 0xb NV12, 0 YUYV */
+	if (cfg[0] > 2 || (cfg[1] != 0xb && cfg[1] != 0))
+		return unsupported("DMA port other than port 0..2 NV12 / YUYV");
+	c.dma[cfg[0]] = true;
+	c.nv12[cfg[0]] = cfg[1] == 0xb;
 	return 1;
 }
 EXPORT_SYMBOL(MHalVpeSclDmaPortConfig);
@@ -410,124 +530,80 @@ EXPORT_SYMBOL(MHalVpeSclPortMirrorFlipConfig);
 
 
 /* Fill the size dependent registers of a program from the configuration: the template holds
- * the verified 3840x2160 -> 1920x1080 values, the registers below carry the input window
- * (0xf00 x 0x870 in the template) or the port output size (0x780 x 0x438). Scale ratio =
- * in << 18 / out [A: only the 2:1 case is verified], 24 bit in two registers (+0x2 = low,
- * +0x4 = high byte), horizontal at 0x1210/1211 + 0x02, vertical at + 0x06. */
+ * the verified 3840x2160 -> 1920x1080 values; HVSP, DMA and crop sizes carry the input window
+ * (0xf00 x 0x870 in the template) or the port output size (0x780 x 0x438). Scale factor =
+ * in << 18 / out [A: only the 2:1 case is verified]. */
 static void fix_sizes(struct scl_reg *p, int n, u16 pmask)
 {
 	u32 rh = ((u32)c.in_w << 18) / c.out_w, rv = ((u32)c.in_h << 18) / c.out_h;
-	int i;
+	int i, port;
 
 	for (i = 0; i < n; i++) {
 		u32 a = p[i].addr;
-		bool wreg = false, hreg = false;
 
-		switch (a) {
-		case 0x121902: case 0x121908: case 0x121040: case 0x121912: case 0x121918: case 0x121140:
-		case 0x121240: case 0x121932: case 0x121938: case 0x121434: case 0x1213c4: case 0x121144:
-		case 0x121044: case 0x121334: case 0x1215a8: case 0x1215b4: case 0x1215b0: case 0x121244:
-		case 0x1215e2:
-			wreg = true;
-			break;
-		case 0x121904: case 0x12190c: case 0x121042: case 0x121914: case 0x12191c: case 0x121142:
-		case 0x121242: case 0x121934: case 0x12193c: case 0x121436: case 0x1213c6: case 0x121146:
-		case 0x121046: case 0x121336: case 0x121246:
-			hreg = true;
-			break;
-		case 0x121002: p[i].val = rh; break;
-		case 0x121004: p[i].val = rh >> 16; break;
-		case 0x121006: p[i].val = rv; break;
-		case 0x121008: p[i].val = rv >> 16; break;
-		case 0x121102: case 0x121104: case 0x121106: case 0x121108:
-		case 0x121202: case 0x121204: case 0x121206: case 0x121208:
-			if (pmask & BIT((a >> 8) & 3)) {	/* same scale as port 0: all ports are 1920x1080 */
-				u32 r = (a & 0xff) <= 0x04 ? rh : rv;
+		for (port = 0; port < 3; port++) {
+			u32 ch = DMA_CH(port);
 
-				p[i].val = (a & 0xff) == 0x04 || (a & 0xff) == 0x08 ? r >> 16 : r;
-			}
-			break;
+			if (a == HVSP(port, HVSP_IN_W) || a == HVSP(port, HVSP_OUT_W) ||
+			    a == ch + DMA_W || a == CROP(port, CROP_IN_W) || a == CROP(port, CROP_W))
+				p[i].val = p[i].val == 0x0f00 ? c.in_w : c.out_w;
+			else if (a == HVSP(port, HVSP_IN_H) || a == HVSP(port, HVSP_OUT_H) ||
+				 a == ch + DMA_H || a == CROP(port, CROP_IN_H) || a == CROP(port, CROP_H))
+				p[i].val = p[i].val == 0x0870 ? c.in_h : c.out_h;
+			else if (!(pmask & BIT(port)))	/* scale factors of the enabled ports */
+				;
+			else if (a == HVSP(port, HVSP_HFAC_LO) || a == HVSP(port, HVSP_VFAC_LO))
+				p[i].val = a == HVSP(port, HVSP_HFAC_LO) ? rh : rv;
+			else if (a == HVSP(port, HVSP_HFAC_HI) || a == HVSP(port, HVSP_VFAC_HI))
+				p[i].val = (a == HVSP(port, HVSP_HFAC_HI) ? rh : rv) >> 16;
 		}
-		/* template sizes: input 0xf00 x 0x870, port output 0x780 x 0x438 */
-		if (wreg)
-			p[i].val = p[i].val == 0x0f00 ? c.in_w : c.out_w;
-		if (hreg)
-			p[i].val = p[i].val == 0x0870 ? c.in_h : c.out_h;
 	}
 }
 
-/* buf: u64 Y address @0, u64 UV address @8 (MIU offsets, 8 byte units in the registers) */
+/* buf: 4 entries of 0x70 bytes, one per port: u64 Y address @0, u64 UV address @8 (MIU offsets,
+ * 8 byte units in the registers), enable byte @0x68 */
 int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 {
-	static const u32 fire[3] = { 0x121302, 0x121308, 0x121402 };
-	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[max(ARRAY_SIZE(prog1b), PROG02_N)], p2[ARRAY_SIZE(prog2) + 3];
-	const u8 *en = (const u8 *)buf + 0x68;	/* enable byte of entry i at + 0x70 * i */
-	const struct scl_reg *src = prog1;
-	int n1 = ARRAY_SIZE(prog1), n2 = 0;
-	u32 y1 = buf[0x70 / 4] >> 3, y2 = buf[0xe0 / 4] >> 3;
-	u32 y = buf[0] >> 3, uv = buf[2] >> 3;
-	bool port2 = en[0xe0] && !en[0] && !en[0x70], port02 = en[0xe0] && en[0] && !en[0x70];
-	int i;
+	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[PROG_MAX], p2[ARRAY_SIZE(prog2) + 3];
+	u32 y[3], uv[3];
+	u16 pmask = 0;
+	int i, n1, n2 = 0;
 
-	if (en[0xe0] && !port2 && !port02)
-		return unsupported("port 2 together with port 1");
-	if (port2 ? !(c.in_ok && c.p2_dma && c.p2_size) :
-		    !(c.in_ok && c.crop_ok && c.size_ok && c.dma_ok) ||
-		    (port02 && !(c.p2_dma && c.p2_size)))
+	for (i = 0; i < 3; i++) {
+		const u32 *e = buf + i * 0x70 / 4;
+
+		if (!((const u8 *)e)[0x68])
+			continue;
+		if (!(c.dma[i] && c.size[i]))
+			return unsupported("a port without its configuration");
+		pmask |= BIT(i);
+		y[i] = e[0] >> 3;
+		uv[i] = e[2] >> 3;
+	}
+	if (!pmask || (pmask & 6) == 6)
+		return unsupported("port set other than 0, 1, 2, 0+1, 0+2");
+	if (!c.in_ok || ((pmask & 3) && !c.crop_ok))
 		return unsupported("a configuration other than the verified one");
 	c.frame++;
-	w16m(0x1210b0, 0, 1);		/* direct writes of the frame bookkeeping, as the vendor Process */
-	w16m(0x1210ba, c.frame, 0xffff);
+	w16m(SW_STATE, 0, 1);		/* direct writes of the frame bookkeeping, as the vendor Process */
+	w16m(SW_FRAME, c.frame, 0xffff);
 	memcpy(p0, prog0, sizeof(p0));
-	if (port2) {
-		src = prog1c;
-		n1 = ARRAY_SIZE(prog1c);
-	} else if (port02) {
-		src = NULL;
-		n1 = PROG02_N;
-	} else if (en[0x70]) {		/* second port enabled in this frame */
-		if (!(c.p1_dma && c.p1_size))
-			return unsupported("port 1 without its configuration");
-		src = prog1b;
-		n1 = ARRAY_SIZE(prog1b);
-	}
-	if (sclown_log && src == prog1b && sclown_log-- > 0)
-		pr_info("scl: frame %u port1 y %#x uv1 %#x\n", c.frame, buf[0x70 / 4], buf[0x78 / 4]);
-	if (src)
-		memcpy(p1, src, n1 * sizeof(p1[0]));
-	else
-		build_prog02(p1);
-	c.pmask = port2 ? 4 : port02 ? 5 : src == prog1b ? 3 : 1;
-	if (!port2)
-		fix_sizes(p1, n1, c.pmask);
 	for (i = 0; i < ARRAY_SIZE(p0); i++)
-		if (p0[i].addr == 0x1210b4)
+		if (p0[i].addr == SW_FRAME_A)
 			p0[i].val = c.frame;
-	for (i = 0; i < n1; i++) {
-		switch (p1[i].addr) {
-		case 0x121310: p1[i].val = y; break;
-		case 0x121312: p1[i].val = y >> 16; break;
-		case 0x121320: p1[i].val = uv; break;
-		case 0x121322: p1[i].val = uv >> 16; break;
-		case 0x1213a0: p1[i].val = y1; break;
-		case 0x1213a2: p1[i].val = y1 >> 16; break;
-		case 0x1213b0: p1[i].val = y1 + 2; break;
-		case 0x1213b2: p1[i].val = (y1 + 2) >> 16; break;
-		case 0x121410: p1[i].val = y2; break;
-		case 0x121412: p1[i].val = y2 >> 16; break;
-		case 0x121420: p1[i].val = y2 + 2; break;
-		case 0x121422: p1[i].val = (y2 + 2) >> 16; break;
-		}
-	}
+	c.pmask = pmask;
+	n1 = build_prog(p1, pmask, c.nv12, y, uv);
+	if (c.crop_ok)		/* port 2 alone has no crop window and keeps the template sizes */
+		fix_sizes(p1, n1, pmask);
 	for (i = 0; i < 3; i++) {	/* fire bit of the enabled ports, as vendor HalSclHwRegFlip */
 		bool on = c.pmask & BIT(i);
 
-		p2[n2++] = (struct scl_reg){ fire[i], on ? 0x0040 : 0, 0x0040 };
+		p2[n2++] = (struct scl_reg){ DMA_CTRL(i), on ? DMA_CTRL_FIRE : 0, DMA_CTRL_FIRE };
 		if (on)
-			p2[n2++] = (struct scl_reg){ 0x1211b6, BIT(i), BIT(i) };
+			p2[n2++] = (struct scl_reg){ SW_PORT_PEND, BIT(i), BIT(i) };
 	}
 	for (i = 0; i < ARRAY_SIZE(prog2); i++)
-		if (prog2[i].addr == 0x121838 || prog2[i].addr == 0x12183c)
+		if (prog2[i].addr == SCL_CMDQ_IRQ_MASK || prog2[i].addr == SCL_CMDQ_IRQ_CLEAR)
 			p2[n2++] = prog2[i];
 	if (cq_multi(q, p0, ARRAY_SIZE(p0)) || cq_multi(q, p1, n1) || cq_multi(q, p2, n2))
 		return 0;
@@ -541,11 +617,11 @@ int MHalVpeSclSetWaitDone(void *ctx, void *q, int flag)
 
 	memcpy(p3, prog3, sizeof(p3));
 	memcpy(p5, prog5, sizeof(p5));
-	if (c.pmask) {		/* 0x1211b4 = enabled ports, 0x1211b6 cleared for them */
+	if (c.pmask) {		/* SW_PORT_REQ = enabled ports, SW_PORT_PEND cleared for them */
 		p5[0].val = c.pmask;
 		p5[1].mask = c.pmask;
 	}
-	if (p3[0].addr == 0x1210b6)
+	if (p3[0].addr == SW_FRAME_B)
 		p3[0].val = c.frame;
 	if (((cq_ev_t)((u32 *)q)[11])(q, SCL_EV_TRIG0) != 0)
 		return 0;
@@ -556,10 +632,10 @@ int MHalVpeSclSetWaitDone(void *ctx, void *q, int flag)
 }
 EXPORT_SYMBOL(MHalVpeSclSetWaitDone);
 
-/* hit counter of the port, 32 bit at bank 0x1210/11/12 + 0xa4 */
+/* output counter of the port */
 int MHalVpeSclGetQpHistogram(void *ctx, int port, u32 *out)
 {
-	u32 a = SCL_QP_HIST + 0x100 * (port & 3);
+	u32 a = HVSP(port & 3, HVSP_HITCNT);
 
 	if (out)
 		*out = r16(a) | (u32)r16(a + 2) << 16;

@@ -18,7 +18,7 @@ VIF ?= vendor
 # (kernel/blobs/mhal_scl_own.c), see scripts/relink.py --scl
 SCL ?= own
 # mhal JPE (JPEG encoder behind MHAL_JPE_*): vendor, shim (forwards and logs) or own (kernel/blobs/mhal_jpe_own.c), see scripts/relink.py --jpe
-JPE ?= vendor
+JPE ?= own
 
 # Kernel source and build tree for the board DTS (dtc from the build tree)
 KSRC ?= $(KDIR)/source

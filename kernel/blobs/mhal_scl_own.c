@@ -15,8 +15,9 @@
  *    word into the types mi_vpe's ISR expects (1 = 0x10, 2 = 0x04, 8 = 0x8000)
  *  - the QP histogram counter read.
  *
- * Only the verified configuration is supported: one port, ISP output
- * 3840x2160, port 0 1920x1080 NV12. Everything else warns and returns 0
+ * Only the verified configurations are supported: ISP output 3840x2160, port 0
+ * 1920x1080 NV12 (optionally with port 1 1920x1080 YUYV for JPEG snapshots), or
+ * port 2 alone 1920x1080 YUYV (V4L2 MJPEG). Everything else warns and returns 0
  * (MHAL boolean failure; success is 1). Mirror/flip/rotation are not used.
  *
  * Part of the proprietary-tainted mhal module: no GPL-only kernel symbols.
@@ -144,8 +145,52 @@ static const struct scl_reg prog1b[] = {
 	{ 0x1215bc, 0x0000, 0xffff },
 };
 
-/* Per-port DMA fire bit 0x40 of 0x121302/308/402 and request flag 0x1211b6, set for the ports
- * enabled in this frame (vendor HalSclHwRegFlip); port 1 entries are inserted by Process. */
+/* port 2 alone (V4L2 MJPEG node, 1920x1080 YUYV 4:2:2), measured with the vendor code: the port 0
+ * program with HVSP 0x1212 / DMA 0x1214 in the roles of 0x1210 / 0x1213, Y at 0x121410/12 and Y + 2
+ * at 0x121420/22 patched per frame. Sizes are the measured 3840x2160 -> 1920x1080 constants. */
+static const struct scl_reg prog1c[] = {
+	{ 0x121804, 0x0000, 0x4303 }, { 0x121302, 0x9f83, 0xd880 }, { 0x121308, 0x9f83, 0xd880 },
+	{ 0x121402, 0xdf83, 0xd880 }, { 0x122fba, 0x0000, 0x0051 }, { 0x122f22, 0x0000, 0x0051 },
+	{ 0x122fa2, 0x1000, 0x0007 }, { 0x121330, 0x0800, 0x0038 }, { 0x12133c, 0x000c, 0x000c },
+	{ 0x122540, 0x7000, 0x0027 }, { 0x122fbe, 0x0000, 0x3303 }, { 0x122fc0, 0x0000, 0x3303 },
+	{ 0x122fc2, 0x0000, 0x3303 }, { 0x122fc4, 0x0000, 0x00ff }, { 0x122fb8, 0x0000, 0x0051 },
+	{ 0x122fbc, 0x0000, 0x0051 }, { 0x121900, 0x0002, 0x0001 }, { 0x121902, 0x0f00, 0x1fff },
+	{ 0x121904, 0x0870, 0x1fff }, { 0x121906, 0x0000, 0x1fff }, { 0x121908, 0x0f00, 0x1fff },
+	{ 0x12190a, 0x0000, 0x1fff }, { 0x12190c, 0x0870, 0x1fff }, { 0x121010, 0x0000, 0x01ff },
+	{ 0x121016, 0x0800, 0xffff }, { 0x121018, 0x8080, 0xcfc3 }, { 0x12100e, 0x0000, 0xffff },
+	{ 0x121002, 0x0000, 0xffff }, { 0x121004, 0x0000, 0x00ff }, { 0x121014, 0x0000, 0x01ff },
+	{ 0x121012, 0x0000, 0xffff }, { 0x121006, 0x0000, 0xffff }, { 0x121008, 0x0000, 0x00ff },
+	{ 0x121040, 0x0f00, 0x1fff }, { 0x121042, 0x0870, 0x0fff }, { 0x121044, 0x0f00, 0x3fff },
+	{ 0x121046, 0x0870, 0x1fff }, { 0x121334, 0x0f00, 0xffff }, { 0x121336, 0x0870, 0xffff },
+	{ 0x1213c0, 0x0800, 0x0038 }, { 0x1213cc, 0x000c, 0x000c }, { 0x122548, 0x7000, 0x0027 },
+	{ 0x122fc8, 0x0000, 0x00ff }, { 0x121910, 0x0002, 0x0001 }, { 0x121912, 0x0f00, 0x1fff },
+	{ 0x121914, 0x0870, 0x1fff }, { 0x121916, 0x0000, 0x1fff }, { 0x121918, 0x0f00, 0x1fff },
+	{ 0x12191a, 0x0000, 0x1fff }, { 0x12191c, 0x0870, 0x1fff }, { 0x121110, 0x0000, 0x01ff },
+	{ 0x121116, 0x0800, 0xffff }, { 0x121118, 0x8080, 0xcfc3 }, { 0x12110e, 0x0000, 0xffff },
+	{ 0x121102, 0x0000, 0xffff }, { 0x121104, 0x0000, 0x00ff }, { 0x121114, 0x0000, 0x01ff },
+	{ 0x121112, 0x0000, 0xffff }, { 0x121106, 0x0000, 0xffff }, { 0x121108, 0x0000, 0x00ff },
+	{ 0x121140, 0x0f00, 0x1fff }, { 0x121142, 0x0870, 0x0fff }, { 0x121144, 0x0f00, 0x3fff },
+	{ 0x121146, 0x0870, 0x1fff }, { 0x1213c4, 0x0f00, 0xffff }, { 0x1213c6, 0x0870, 0xffff },
+	{ 0x121430, 0x0800, 0x0038 }, { 0x12143c, 0x0004, 0x000c }, { 0x122550, 0x7000, 0x0027 },
+	{ 0x122fca, 0x0000, 0x00ff }, { 0x121930, 0x0002, 0x0001 }, { 0x121932, 0x0f00, 0x1fff },
+	{ 0x121934, 0x0870, 0x1fff }, { 0x121936, 0x0000, 0x1fff }, { 0x121938, 0x0f00, 0x1fff },
+	{ 0x12193a, 0x0000, 0x1fff }, { 0x12193c, 0x0870, 0x1fff }, { 0x121210, 0x0120, 0x01ff },
+	{ 0x121216, 0x4343, 0xffff }, { 0x121218, 0xcfc3, 0xcfc3 }, { 0x12120e, 0x0000, 0xffff },
+	{ 0x121202, 0x0000, 0xffff }, { 0x121204, 0x0008, 0x00ff }, { 0x121214, 0x0120, 0x01ff },
+	{ 0x121212, 0x0000, 0xffff }, { 0x121206, 0x0000, 0xffff }, { 0x121208, 0x0008, 0x00ff },
+	{ 0x121240, 0x0f00, 0x1fff }, { 0x121242, 0x0870, 0x0fff }, { 0x121244, 0x0780, 0x3fff },
+	{ 0x121246, 0x0438, 0x1fff }, { 0x121434, 0x0780, 0xffff }, { 0x121436, 0x0438, 0xffff },
+	{ 0x121410, 0x1c00, 0xffff }, { 0x121412, 0x00b8, 0xffff }, { 0x121420, 0x1c02, 0xffff },
+	{ 0x121422, 0x00b8, 0xffff }, { 0x1225b0, 0x0000, 0xffff }, { 0x1225b2, 0x0000, 0xffff },
+	{ 0x1215a6, 0x0000, 0x0080 }, { 0x1215e2, 0x0780, 0xffff }, { 0x1215e6, 0x0000, 0xffff },
+	{ 0x1218ca, 0x0003, 0xffff }, { 0x1218cc, 0x0000, 0x0f00 }, { 0x1218d0, 0x0000, 0xffff },
+	{ 0x1218d2, 0x0000, 0xffff }, { 0x1218d4, 0x0000, 0xffff }, { 0x1218d6, 0x0000, 0xffff },
+	{ 0x1218d8, 0x0000, 0xffff }, { 0x1218da, 0x0000, 0xffff }, { 0x1218dc, 0x0000, 0xffff },
+	{ 0x1218de, 0x0000, 0xffff }, { 0x121566, 0x0015, 0x0004 },
+};
+
+/* Per-port DMA fire bit 0x40 of 0x121302/308/402 and request flag 0x1211b6 for the ports enabled
+ * in this frame (vendor HalSclHwRegFlip): Process builds them, only the IRQ pulse tail is used. */
 static const struct scl_reg prog2[] = {
 	{ 0x121302, 0x0040, 0x0040 }, { 0x1211b6, 0x0001, 0x0001 }, { 0x121308, 0x0000, 0x0040 },
 	{ 0x121402, 0x0000, 0x0040 }, { 0x121838, 0xfffd, 0x0002 }, { 0x12183c, 0x0002, 0x0002 },
@@ -168,7 +213,7 @@ static struct {
 	bool created;
 	u32 frame;
 	bool in_ok, crop_ok, size_ok, dma_ok;
-	bool p1_dma, p1_size;
+	bool p1_dma, p1_size, p2_dma, p2_size;
 	u16 pmask;		/* ports enabled in the current frame */
 	u16 in_w, in_h, out_w, out_h;
 	bool warned;
@@ -291,6 +336,8 @@ int MHalVpeSclPortSizeConfig(void *ctx, const u32 *cfg)
 		return unsupported("port size other than 1920x1080");
 	if (cfg[0] == 1)
 		c.p1_size = true;
+	else if (cfg[0] == 2)
+		c.p2_size = true;
 	else
 		c.size_ok = true;
 	c.out_w = cfg[1] & 0xffff;
@@ -305,8 +352,10 @@ int MHalVpeSclDmaPortConfig(void *ctx, const u32 *cfg)
 		c.dma_ok = true;
 	else if (cfg[0] == 1 && cfg[1] == 0)
 		c.p1_dma = true;
+	else if (cfg[0] == 2 && cfg[1] == 0)
+		c.p2_dma = true;
 	else
-		return unsupported("DMA port other than port 0 NV12 / port 1 YUYV");
+		return unsupported("DMA port other than port 0 NV12 / port 1, 2 YUYV");
 	return 1;
 }
 EXPORT_SYMBOL(MHalVpeSclDmaPortConfig);
@@ -319,6 +368,8 @@ int MHalVpeSclPreCropConfig(void *ctx, const u32 *cfg, u32 size)
 		c.in_w = size & 0xffff;
 		c.in_h = size >> 16;
 	}
+	else if (size == 0 && cfg[0] == 2)
+		;	/* port 2 alone: no crop, the full ISP output */
 	else if (!(size == 1 && cfg[9] == 0x780 && cfg[10] == 0x438))	/* port crop window */
 		return unsupported("input other than 3840x2160");
 	return 1;
@@ -380,20 +431,29 @@ static void fix_sizes(struct scl_reg *p, int n, bool port1)
 /* buf: u64 Y address @0, u64 UV address @8 (MIU offsets, 8 byte units in the registers) */
 int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 {
-	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[ARRAY_SIZE(prog1b)], p2[ARRAY_SIZE(prog2) + 1];
+	static const u32 fire[3] = { 0x121302, 0x121308, 0x121402 };
+	struct scl_reg p0[ARRAY_SIZE(prog0)], p1[ARRAY_SIZE(prog1b)], p2[ARRAY_SIZE(prog2) + 3];
+	const u8 *en = (const u8 *)buf + 0x68;	/* enable byte of entry i at + 0x70 * i */
 	const struct scl_reg *src = prog1;
 	int n1 = ARRAY_SIZE(prog1), n2 = 0;
-	u32 y1 = buf[0x70 / 4] >> 3;
+	u32 y1 = buf[0x70 / 4] >> 3, y2 = buf[0xe0 / 4] >> 3;
 	u32 y = buf[0] >> 3, uv = buf[2] >> 3;
+	bool port2 = en[0xe0] && !en[0] && !en[0x70];
 	int i;
 
-	if (!(c.in_ok && c.crop_ok && c.size_ok && c.dma_ok))
+	if (en[0xe0] && !port2)
+		return unsupported("port 2 together with port 0/1");
+	if (port2 ? !(c.in_ok && c.p2_dma && c.p2_size) :
+		    !(c.in_ok && c.crop_ok && c.size_ok && c.dma_ok))
 		return unsupported("a configuration other than the verified one");
 	c.frame++;
 	w16m(0x1210b0, 0, 1);		/* direct writes of the frame bookkeeping, as the vendor Process */
 	w16m(0x1210ba, c.frame, 0xffff);
 	memcpy(p0, prog0, sizeof(p0));
-	if (((const u8 *)buf)[0xd8]) {	/* second port enabled in this frame */
+	if (port2) {
+		src = prog1c;
+		n1 = ARRAY_SIZE(prog1c);
+	} else if (en[0x70]) {		/* second port enabled in this frame */
 		if (!(c.p1_dma && c.p1_size))
 			return unsupported("port 1 without its configuration");
 		src = prog1b;
@@ -402,7 +462,8 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 	if (sclown_log && src == prog1b && sclown_log-- > 0)
 		pr_info("scl: frame %u port1 y %#x uv1 %#x\n", c.frame, buf[0x70 / 4], buf[0x78 / 4]);
 	memcpy(p1, src, n1 * sizeof(p1[0]));
-	fix_sizes(p1, n1, src == prog1b);
+	if (!port2)
+		fix_sizes(p1, n1, src == prog1b);
 	for (i = 0; i < ARRAY_SIZE(p0); i++)
 		if (p0[i].addr == 0x1210b4)
 			p0[i].val = c.frame;
@@ -416,17 +477,23 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 		case 0x1213a2: p1[i].val = y1 >> 16; break;
 		case 0x1213b0: p1[i].val = y1 + 2; break;
 		case 0x1213b2: p1[i].val = (y1 + 2) >> 16; break;
+		case 0x121410: p1[i].val = y2; break;
+		case 0x121412: p1[i].val = y2 >> 16; break;
+		case 0x121420: p1[i].val = y2 + 2; break;
+		case 0x121422: p1[i].val = (y2 + 2) >> 16; break;
 		}
 	}
-	c.pmask = src == prog1b ? 3 : 1;
-	for (i = 0; i < ARRAY_SIZE(prog2); i++) {
-		p2[n2] = prog2[i];
-		if (p2[n2].addr == 0x121308 && (c.pmask & 2)) {
-			p2[n2++].val = 0x0040;
-			p2[n2] = (struct scl_reg){ 0x1211b6, 0x0002, 0x0002 };
-		}
-		n2++;
+	c.pmask = port2 ? 4 : src == prog1b ? 3 : 1;
+	for (i = 0; i < 3; i++) {	/* fire bit of the enabled ports, as vendor HalSclHwRegFlip */
+		bool on = c.pmask & BIT(i);
+
+		p2[n2++] = (struct scl_reg){ fire[i], on ? 0x0040 : 0, 0x0040 };
+		if (on)
+			p2[n2++] = (struct scl_reg){ 0x1211b6, BIT(i), BIT(i) };
 	}
+	for (i = 0; i < ARRAY_SIZE(prog2); i++)
+		if (prog2[i].addr == 0x121838 || prog2[i].addr == 0x12183c)
+			p2[n2++] = prog2[i];
 	if (cq_multi(q, p0, ARRAY_SIZE(p0)) || cq_multi(q, p1, n1) || cq_multi(q, p2, n2))
 		return 0;
 	return 1;

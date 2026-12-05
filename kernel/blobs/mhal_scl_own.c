@@ -16,9 +16,11 @@
  *  - the QP histogram counter read.
  *
  * Only the verified configurations are supported: ISP output 3840x2160, ports
- * NV12 or YUYV with any even down-scale (up to 6:1 per axis) or 1:1 in both axes, port sets
- * 0, 1, 2, 0 + 1 and 0 + 2 (Divinus JPEG snapshot = port 1 YUYV, V4L2 H.264 node = port 1 NV12,
- * V4L2 MJPEG node = port 2 YUYV). Everything else warns and returns 0 (MHAL boolean failure; success is 1).
+ * NV12 or YUYV with any even down-scale (up to 6:1 per axis) or 1:1 in both axes, any port set;
+ * with ports 1 and 2 on, port 2 scales the port 1 output (Divinus: port 0 H.264, port 1 MJPEG
+ * stream or JPEG snapshot, port 2 JPEG snapshot with MJPEG on; V4L2 H.264 node = port 1 NV12,
+ * V4L2 MJPEG node = port 2 YUYV). Ports 1 + 2 without port 0 are composed but not measured.
+ * Everything else warns and returns 0 (MHAL boolean failure; success is 1).
  * Mirror/flip/rotation are not used.
  *
  * Part of the proprietary-tainted mhal module: no GPL-only kernel symbols.
@@ -273,7 +275,8 @@ static struct {
  * Port sections (template entries): port 0 16..38, port 1 39..65, port 2 66..92 (crop window,
  * HVSP, DMA size, format) plus DMA_CTRL at 1..3; the format bits are set per port. With port 1
  * on, the port 2 section holds the values the vendor writes then (prog1b, HVSP 2 programmed
- * 1920x1080 -> 3840x2160 although port 2 is off); port 1 + port 2 is not measured.
+ * 1920x1080 -> 3840x2160 although port 2 is off). With ports 1 and 2 on, scaler 2 takes the
+ * output of scaler 1: HVSP 2 and crop window 3 input = port 1 output size (measured 0+1+2).
  */
 #define PROG_MAX	(ARRAY_SIZE(prog1) + 2 * 8)
 #define PROG_HDR	93		/* entries before the first DMA block */
@@ -605,6 +608,11 @@ static void fix_sizes(struct scl_reg *p, int n, u16 pmask)
 	for (port = 0; port < 3; port++) {
 		u32 iw = c.in_w, ih = c.in_h;
 
+		if (port == 2 && (pmask & 6) == 6) {	/* scaler 2 behind scaler 1 */
+			iw = ow[1];
+			ih = oh[1];
+		}
+
 		if (pmask & BIT(port)) {
 			axis_prog(p, n, port, true, iw, ow[port]);
 			axis_prog(p, n, port, false, ih, oh[port]);
@@ -632,6 +640,14 @@ static void fix_sizes(struct scl_reg *p, int n, u16 pmask)
 	for (i = 0; i < n; i++) {
 		u32 a = p[i].addr;
 
+		if ((pmask & 6) == 6 && (a == HVSP(2, HVSP_IN_W) || a == CROP(2, CROP_IN_W))) {
+			p[i].val = ow[1];
+			continue;
+		}
+		if ((pmask & 6) == 6 && (a == HVSP(2, HVSP_IN_H) || a == CROP(2, CROP_IN_H))) {
+			p[i].val = oh[1];
+			continue;
+		}
 		for (port = 0; port < 3; port++) {
 			u32 ch = DMA_CH(port);
 
@@ -668,8 +684,12 @@ int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n)
 		ys[i] = e[6];	/* strides in bytes @0x18, @0x1c */
 		cs[i] = e[7];
 	}
-	if (!pmask || (pmask & 6) == 6)
-		return unsupported("port set other than 0, 1, 2, 0+1, 0+2");
+	if (!pmask)
+		return unsupported("a frame without ports");
+	/* ports 1 + 2: scaler 2 takes the output of scaler 1 (vendor programs, measured) */
+	if ((pmask & 6) == 6 && (!axis_ok(c.out_w[1], c.out_w[2]) || !axis_ok(c.out_h[1], c.out_h[2]) ||
+				 (c.out_w[1] == c.out_w[2]) != (c.out_h[1] == c.out_h[2])))
+		return unsupported("port 2 that is not a down-scale (or 1:1) of port 1");
 	if (!c.in_ok || ((pmask & 3) && !c.crop_ok))
 		return unsupported("a configuration other than the verified one");
 	c.frame++;

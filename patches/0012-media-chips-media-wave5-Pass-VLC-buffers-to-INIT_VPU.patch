@@ -1,0 +1,174 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Pass VLC and cinfo buffers in INIT_VPU
+
+The SigmaStar encoder firmware wants buffers for the VLC and cinfo data of
+its encoder cores, passed as additional INIT_VPU parameters. Add a
+vlc_buf quirk, together with the maximum picture size used to size the
+buffers. A minimum size is used for small maximum sizes.
+
+The buffers are allocated once, kept for the lifetime of the device and
+passed again whenever the firmware is (re)initialised.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/iopoll.h>
+ #include <linux/bitfield.h>
++#include <linux/sizes.h>
+ #include "wave5-vpu.h"
+ #include "wave5.h"
+ #include "wave5-regdefine.h"
+@@ -428,6 +429,43 @@
+ 	vpu_write_reg(vpu_dev, W5_VPU_REMAP_PADDR, code_base + index * W5_REMAP_MAX_SIZE);
+ }
+ 
++/*
++ * The SigmaStar firmware wants buffers for the VLC and cinfo data of the
++ * encoder cores, passed as additional INIT_VPU parameters.
++ */
++static int wave5_vpu_init_vlc_buf(struct vpu_device *vpu_dev)
++{
++	const struct wave5_vpu_quirks *quirks = vpu_dev->quirks;
++	u32 width = quirks->max_width;
++	u32 height = quirks->max_height;
++	u32 vlc_size, cinfo_size;
++	int ret;
++
++	if (width * height < WAVE5_SS_MIN_VLC_AREA) {
++		width = WAVE5_SS_MIN_VLC_WIDTH;
++		height = WAVE5_SS_MIN_VLC_HEIGHT;
++	}
++
++	vlc_size = ALIGN((((width * height * 3) >> 3) * 3) >> 1, SZ_4K);
++	cinfo_size = ALIGN(DIV_ROUND_UP(width, 16) * DIV_ROUND_UP(height, 16) * 8, SZ_4K);
++
++	if (!vpu_dev->vlc_buf.vaddr) {
++		vpu_dev->vlc_buf.size = VLC_BUF_NUM * (vlc_size + cinfo_size);
++		ret = wave5_vdi_allocate_dma_memory(vpu_dev, &vpu_dev->vlc_buf);
++		if (ret) {
++			vpu_dev->vlc_buf.size = 0;
++			return ret;
++		}
++	}
++
++	vpu_write_reg(vpu_dev, W5_CMD_INIT_SS_VLC_SIZE, vlc_size);
++	vpu_write_reg(vpu_dev, W5_CMD_INIT_SS_CINFO_SIZE, cinfo_size);
++	vpu_write_reg(vpu_dev, W5_CMD_INIT_SS_VLC_BUF_ADDR, vpu_dev->vlc_buf.daddr);
++	vpu_write_reg(vpu_dev, W5_CMD_INIT_SS_VLC_BUF_SIZE, vpu_dev->vlc_buf.size);
++
++	return 0;
++}
++
+ int wave5_vpu_init(struct device *dev, u8 *fw, size_t size)
+ {
+ 	struct vpu_buf *common_vb;
+@@ -517,6 +555,12 @@
+ 		vpu_write_reg(vpu_dev, W515_CMD_SEC_AXI_SIZE, vpu_dev->sram_buf.size);
+ 	}
+ 
++	if (vpu_dev->quirks && vpu_dev->quirks->vlc_buf) {
++		ret = wave5_vpu_init_vlc_buf(vpu_dev);
++		if (ret)
++			return ret;
++	}
++
+ 	vpu_write_reg(vpu_dev, W5_VPU_BUSY_STATUS, 1);
+ 	vpu_write_reg(vpu_dev, W5_COMMAND, W5_INIT_VPU);
+ 	vpu_write_reg(vpu_dev, W5_VPU_REMAP_CORE_START, 1);
+@@ -1216,6 +1260,12 @@
+ 				      vpu_dev->sram_buf.size);
+ 		}
+ 
++		if (vpu_dev->quirks && vpu_dev->quirks->vlc_buf) {
++			ret = wave5_vpu_init_vlc_buf(vpu_dev);
++			if (ret)
++				return ret;
++		}
++
+ 		vpu_write_reg(vpu_dev, W5_VPU_BUSY_STATUS, 1);
+ 		vpu_write_reg(vpu_dev, W5_COMMAND, W5_INIT_VPU);
+ 		vpu_write_reg(vpu_dev, W5_VPU_REMAP_CORE_START, 1);
+@@ -1343,6 +1393,12 @@
+ 				      vpu_dev->sram_buf.size);
+ 		}
+ 
++		if (vpu_dev->quirks && vpu_dev->quirks->vlc_buf) {
++			ret = wave5_vpu_init_vlc_buf(vpu_dev);
++			if (ret)
++				return ret;
++		}
++
+ 		vpu_write_reg(vpu_dev, W5_VPU_BUSY_STATUS, 1);
+ 		vpu_write_reg(vpu_dev, W5_COMMAND, W5_WAKEUP_VPU);
+ 		/* Start VPU after settings */
+--- a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+@@ -209,6 +209,11 @@
+ #define W5_CMD_INIT_ADDR_TASK_BUF0		(W5_REG_BASE + 0x0138)
+ #define W5_CMD_INIT_TASK_BUF_SIZE		(W5_REG_BASE + 0x0178)
+ #define W5_SEC_AXI_PARAM                        (W5_REG_BASE + 0x0180)
++/* INIT_VPU parameters of the SigmaStar flavour of the firmware */
++#define W5_CMD_INIT_SS_VLC_SIZE                 (W5_REG_BASE + 0x0134)
++#define W5_CMD_INIT_SS_CINFO_SIZE               (W5_REG_BASE + 0x0138)
++#define W5_CMD_INIT_SS_VLC_BUF_ADDR             (W5_REG_BASE + 0x0158)
++#define W5_CMD_INIT_SS_VLC_BUF_SIZE             (W5_REG_BASE + 0x015C)
+ /*
+  * SigmaStar interrupt bridge, 16-bit registers at a 4 byte stride. The meaning
+  * is derived from the vendor behaviour: the interrupt only arrives once
+--- a/drivers/media/platform/chips-media/wave5/wave5-vdi.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vdi.c
+@@ -71,6 +71,7 @@
+ 	struct vpu_device *vpu_dev = dev_get_drvdata(dev);
+ 
+ 	vpu_dev->vdb_register = NULL;
++	wave5_vdi_free_dma_memory(vpu_dev, &vpu_dev->vlc_buf);
+ 	wave5_vdi_free_dma_memory(vpu_dev, &vpu_dev->common_mem);
+ 
+ 	return 0;
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -746,6 +746,9 @@
+  *	is used instead (treated as a supported WAVE521 variant)
+  * @bus_idle_status: if non-zero, value of the bus status registers meaning idle
+  * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
++ * @vlc_buf: the firmware wants VLC/cinfo buffers passed in INIT_VPU
++ * @max_width: maximum picture width used to size the VLC/cinfo buffers
++ * @max_height: maximum picture height used to size the VLC/cinfo buffers
+  * @set_fb_option: if non-zero, value of the extra SET_FB option register
+  * @has_bridge: the VPU interrupt is routed through a bridge register bank
+  *	(second "bridge" register resource) which has to be set up and acked
+@@ -757,6 +760,9 @@
+ 	u32 product_code;
+ 	u32 bus_idle_status;
+ 	u32 reset_blocks;
++	bool vlc_buf;
++	u32 max_width;
++	u32 max_height;
+ 	u32 set_fb_option;
+ 	bool has_bridge;
+ 	bool seq_done_in_cmd_done;
+@@ -778,6 +784,7 @@
+ 	enum product_id product;
+ 	struct vpu_attr attr;
+ 	struct vpu_buf common_mem;
++	struct vpu_buf vlc_buf;
+ 	void __iomem *bridge;
+ 	const struct wave5_vpu_quirks *quirks;
+ 	u32 last_performance_cycles;
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuconfig.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuconfig.h
+@@ -71,6 +71,11 @@
+ /************************************************************************/
+ #define VLC_BUF_NUM                     (2)
+ 
++/* SigmaStar firmware: VLC buffer sizing */
++#define WAVE5_SS_MIN_VLC_WIDTH		2048
++#define WAVE5_SS_MIN_VLC_HEIGHT		1088
++#define WAVE5_SS_MIN_VLC_AREA		0x220000
++
+ #define WAVE521_COMMAND_QUEUE_DEPTH	(2)
+ #define WAVE515_COMMAND_QUEUE_DEPTH	(4)
+ 

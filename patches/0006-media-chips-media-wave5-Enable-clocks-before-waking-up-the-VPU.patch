@@ -1,0 +1,37 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Enable clocks before waking up the VPU
+
+wave5_pm_resume() sends the wake up command to the VPU before the clocks
+are enabled, which means the registers are accessed while the block is
+not clocked. This only works while the clocks are left running by the
+suspend path or by the SoC. Also, the result of the wake up is ignored.
+
+Enable the clocks first, then wake up the VPU, and fail the resume (with
+the clocks disabled again) if the wake up fails.
+
+Fixes: 2092b3833487 ("media: chips-media: wave5: Support runtime suspend/resume")
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -240,13 +240,19 @@
+ 	struct vpu_device *vpu = dev_get_drvdata(dev);
+ 	int ret = 0;
+ 
+-	wave5_vpu_sleep_wake(dev, false, NULL, 0);
+ 	ret = clk_bulk_prepare_enable(vpu->num_clks, vpu->clks);
+ 	if (ret) {
+ 		dev_err(dev, "Enabling clocks, fail: %d\n", ret);
+ 		return ret;
+ 	}
+ 
++	ret = wave5_vpu_sleep_wake(dev, false, NULL, 0);
++	if (ret) {
++		dev_err(dev, "Waking up the VPU, fail: %d\n", ret);
++		clk_bulk_disable_unprepare(vpu->num_clks, vpu->clks);
++		return ret;
++	}
++
+ 	if (vpu->irq < 0 && !hrtimer_active(&vpu->hrtimer))
+ 		hrtimer_start(&vpu->hrtimer, ns_to_ktime(vpu->vpu_poll_interval * NSEC_PER_MSEC),
+ 			      HRTIMER_MODE_REL_PINNED);

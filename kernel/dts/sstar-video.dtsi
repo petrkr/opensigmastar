@@ -107,6 +107,23 @@
 		status = "okay";
 	};
 
+	/*
+	 * Mainline wave5 on the same VPU, for firmware boot tests only. The
+	 * vendor venc node above shares the unit address and registers, only
+	 * one of them may be used at a time.
+	 */
+	video-codec@345200 {
+		compatible = "sstar,ssc338q-wave521";
+		reg = <0x345200 0xe00>, <0x2c5200 0x100>;
+		reg-names = "vpu", "bridge";
+		interrupts-extended = <&intc_irq GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clkgen SSC338Q_CLKGEN_VHE>, <&clkgen SSC338Q_CLKGEN_MFE>;
+		/* reset default of the VHE mux is the encoder PLL (no driver, off):
+		 * vendor uses 384 MHz (VHE) and 320 MHz (second core clock) */
+		assigned-clocks = <&clkgen SSC338Q_CLKGEN_VHE>, <&clkgen SSC338Q_CLKGEN_MFE>;
+		assigned-clock-parents = <&upll_384m>, <&upll_320m>;
+	};
+
 	jpe@2c4000 {
 		compatible = "sstar,cedric-jpe";
 		reg = <0x2c4000 0x100>;

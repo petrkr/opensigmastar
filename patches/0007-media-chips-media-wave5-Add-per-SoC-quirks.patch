@@ -1,0 +1,151 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Add per-SoC quirks
+
+Integrations of the Wave5 IP in other SoCs differ in details that cannot
+be probed. Add a quirks structure to the match data and the first set of
+members:
+
+- product_code: the register window of the SoC does not cover
+  PRODUCT_NUMBER, so the code is provided instead of being read. All
+  users of the register go through a new helper.
+- bus_idle_status: value of the bus status registers meaning idle, as the
+  value used for the TI SoC does not apply.
+- reset_blocks: the set of blocks to reset on a software reset.
+
+No functional change for the existing platform, which has no quirks.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -173,6 +173,8 @@
+ 	    vpu_dev->product_code == WAVE521_CODE ||
+ 	    vpu_dev->product_code == WAVE521E1_CODE)
+ 		gdi_status_check_value = 0x00ff1f3f;
++	if (vpu_dev->quirks && vpu_dev->quirks->bus_idle_status)
++		gdi_status_check_value = vpu_dev->quirks->bus_idle_status;
+ 
+ 	return wave5_wait_fio_readl(vpu_dev, addr, gdi_status_check_value);
+ }
+@@ -197,7 +199,7 @@
+ 
+ unsigned int wave5_vpu_get_product_id(struct vpu_device *vpu_dev)
+ {
+-	u32 val = vpu_read_reg(vpu_dev, W5_PRODUCT_NUMBER);
++	u32 val = wave5_vdi_read_product_code(vpu_dev);
+ 
+ 	switch (val) {
+ 	case WAVE515_CODE:
+@@ -205,6 +207,9 @@
+ 	case WAVE521C_CODE:
+ 		return PRODUCT_ID_521;
+ 	case WAVE521_CODE:
++		if (vpu_dev->quirks && vpu_dev->quirks->product_code == WAVE521_CODE)
++			return PRODUCT_ID_521;
++		fallthrough;
+ 	case WAVE521C_DUAL_CODE:
+ 	case WAVE521E1_CODE:
+ 	case WAVE511_CODE:
+@@ -593,7 +598,7 @@
+ 		return ret;
+ 	}
+ 
+-	p_dec_info->product_code = vpu_read_reg(inst->dev, W5_PRODUCT_NUMBER);
++	p_dec_info->product_code = wave5_vdi_read_product_code(inst->dev);
+ 
+ 	return 0;
+ }
+@@ -1431,6 +1436,8 @@
+ 	case SW_RESET_FORCE:
+ 	case SW_RESET_SAFETY:
+ 		val = W5_RST_BLOCK_ALL;
++		if (vpu_dev->quirks && vpu_dev->quirks->reset_blocks)
++			val = vpu_dev->quirks->reset_blocks;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -1602,7 +1609,7 @@
+ 	p_enc_info->stream_buf_end_addr = buffer_addr + buffer_size;
+ 	p_enc_info->stride = 0;
+ 	p_enc_info->initial_info_obtained = false;
+-	p_enc_info->product_code = vpu_read_reg(inst->dev, W5_PRODUCT_NUMBER);
++	p_enc_info->product_code = wave5_vdi_read_product_code(inst->dev);
+ 
+ 	return 0;
+ free_vb_work:
+--- a/drivers/media/platform/chips-media/wave5/wave5-vdi.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vdi.c
+@@ -86,6 +86,15 @@
+ 	return readl(vpu_dev->vdb_register + addr);
+ }
+ 
++u32 wave5_vdi_read_product_code(struct vpu_device *vpu_dev)
++{
++	/* PRODUCT_NUMBER may be outside of the mapped register window */
++	if (vpu_dev->quirks && vpu_dev->quirks->product_code)
++		return vpu_dev->quirks->product_code;
++
++	return wave5_vdi_read_register(vpu_dev, VPU_PRODUCT_CODE_REGISTER);
++}
++
+ int wave5_vdi_clear_memory(struct vpu_device *vpu_dev, struct vpu_buf *vb)
+ {
+ 	if (!vb || !vb->vaddr) {
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -27,6 +27,7 @@
+ 	int flags;
+ 	const char *fw_name;
+ 	u32 sram_size;
++	const struct wave5_vpu_quirks *quirks;
+ };
+ 
+ static int vpu_poll_interval = 5;
+@@ -331,7 +332,8 @@
+ 
+ 	dev->sram_size = match_data->sram_size;
+ 
+-	dev->product_code = wave5_vdi_read_register(dev, VPU_PRODUCT_CODE_REGISTER);
++	dev->quirks = match_data->quirks;
++	dev->product_code = wave5_vdi_read_product_code(dev);
+ 	ret = wave5_vdi_init(&pdev->dev);
+ 	if (ret < 0) {
+ 		dev_err(&pdev->dev, "wave5_vdi_init, fail: %d\n", ret);
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -740,6 +740,19 @@
+ 	u32 param_buf_size;
+ };
+ 
++/**
++ * struct wave5_vpu_quirks - integration specific differences of the VPU
++ * @product_code: if non-zero, PRODUCT_NUMBER is not readable and this value
++ *	is used instead (treated as a supported WAVE521 variant)
++ * @bus_idle_status: if non-zero, value of the bus status registers meaning idle
++ * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
++ */
++struct wave5_vpu_quirks {
++	u32 product_code;
++	u32 bus_idle_status;
++	u32 reset_blocks;
++};
++
+ struct vpu_device {
+ 	struct device *dev;
+ 	struct v4l2_device v4l2_dev;
+@@ -755,6 +768,7 @@
+ 	enum product_id product;
+ 	struct vpu_attr attr;
+ 	struct vpu_buf common_mem;
++	const struct wave5_vpu_quirks *quirks;
+ 	u32 last_performance_cycles;
+ 	u32 sram_size;
+ 	struct gen_pool *sram_pool;
+@@ -846,6 +860,7 @@
+ 
+ void wave5_vdi_write_register(struct vpu_device *vpu_dev, u32 addr, u32 data);
+ u32 wave5_vdi_read_register(struct vpu_device *vpu_dev, u32 addr);
++u32 wave5_vdi_read_product_code(struct vpu_device *vpu_dev);
+ int wave5_vdi_clear_memory(struct vpu_device *vpu_dev, struct vpu_buf *vb);
+ int wave5_vdi_allocate_dma_memory(struct vpu_device *vpu_dev, struct vpu_buf *vb);
+ int wave5_vdi_allocate_array(struct vpu_device *vpu_dev, struct vpu_buf *array, unsigned int count,

@@ -1,0 +1,70 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Add SigmaStar SSC338Q encoder
+
+Add the Wave521 encoder of the SigmaStar SSC338Q. It is an encoder only
+variant, uses its own firmware image and needs the quirks added in the
+previous patches. The DRAM is seen by the VPU at a different address,
+which is described by dma-ranges in the device tree.
+
+The SoC has no SRAM for the VPU, so do not warn about the missing sram
+node when the match data does not ask for one. Allow building the
+driver for the MStar/SigmaStar ARMv7 platforms.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/Kconfig
++++ b/drivers/media/platform/chips-media/wave5/Kconfig
+@@ -3,7 +3,7 @@
+ 	tristate "Chips&Media Wave Codec Driver"
+ 	depends on V4L_MEM2MEM_DRIVERS
+ 	depends on VIDEO_DEV && OF
+-	depends on ARCH_K3 || COMPILE_TEST
++	depends on ARCH_K3 || ARCH_MSTARV7 || COMPILE_TEST
+ 	select VIDEOBUF2_DMA_CONTIG
+ 	select VIDEOBUF2_VMALLOC
+ 	select V4L2_MEM2MEM_DEV
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -371,7 +371,7 @@
+ 	}
+ 
+ 	dev->sram_pool = of_gen_pool_get(pdev->dev.of_node, "sram", 0);
+-	if (!dev->sram_pool)
++	if (!dev->sram_pool && match_data->sram_size)
+ 		dev_warn(&pdev->dev, "sram node not found\n");
+ 
+ 	dev->sram_size = match_data->sram_size;
+@@ -535,8 +535,33 @@
+ 	.sram_size = (64 * 1024),
+ };
+ 
++/*
++ * SigmaStar SSC338Q: the register window ends before PRODUCT_NUMBER, the DRAM
++ * is seen by the VPU at phys - 0x20000000 (handled by dma-ranges) and the
++ * firmware is an encoder only variant with extended INIT_VPU parameters.
++ */
++static const struct wave5_vpu_quirks sstar_ssc338q_quirks = {
++	.product_code = WAVE521_CODE,
++	.bus_idle_status = 0x3f,
++	.reset_blocks = 0x0fffffff,
++	.vlc_buf = true,
++	.max_width = 3840,
++	.max_height = 2176,
++	.set_fb_option = 0xa00000,
++	.no_sleep = true,
++	.has_bridge = true,
++	.seq_done_in_cmd_done = true,
++};
++
++static const struct wave5_match_data sstar_ssc338q_wave521_data = {
++	.flags = WAVE5_IS_ENC,
++	.fw_name = "sstar/chagall.bin",
++	.quirks = &sstar_ssc338q_quirks,
++};
++
+ static const struct of_device_id wave5_dt_ids[] = {
+ 	{ .compatible = "ti,j721s2-wave521c", .data = &ti_wave521c_data },
++	{ .compatible = "sstar,ssc338q-wave521", .data = &sstar_ssc338q_wave521_data },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, wave5_dt_ids);

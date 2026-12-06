@@ -1,0 +1,53 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Handle sequence completion reported as command done
+
+With the SigmaStar firmware the completion of the SET_PARAM and INIT_SEQ
+commands is reported in RET_QUEUE_CMD_DONE_INST, as is already the case
+for WAVE515, instead of RET_SEQ_DONE_INSTANCE_INFO. Without this the
+encoder instance never sees the completion and times out.
+
+Add a seq_done_in_cmd_done quirk and handle it like WAVE515.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -1279,6 +1279,7 @@
+ 		return ret;
+ 	}
+ 
++	/* Command completion was already detected by the busy flag */
+ 	if (wave5_vpu_wait_interrupt(inst, VPU_ENC_TIMEOUT) < 0) {
+ 		dev_err(inst->dev->dev, "%s: wave5_vpu_wait_interrupt failed\n", __func__);
+ 		return -EINVAL;
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -104,7 +104,8 @@
+ 
+ 		if (irq_reason & BIT(INT_WAVE5_INIT_SEQ) ||
+ 		    irq_reason & BIT(INT_WAVE5_ENC_SET_PARAM)) {
+-			if (dev->product_code == WAVE515_CODE &&
++			if ((dev->product_code == WAVE515_CODE ||
++			     (dev->quirks && dev->quirks->seq_done_in_cmd_done)) &&
+ 			    (cmd_done & BIT(inst->id))) {
+ 				cmd_done &= ~BIT(inst->id);
+ 				wave5_vdi_write_register(dev, W5_RET_QUEUE_CMD_DONE_INST,
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -748,6 +748,8 @@
+  * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
+  * @has_bridge: the VPU interrupt is routed through a bridge register bank
+  *	(second "bridge" register resource) which has to be set up and acked
++ * @seq_done_in_cmd_done: SET_PARAM/INIT_SEQ completion is reported in
++ *	RET_QUEUE_CMD_DONE_INST instead of RET_SEQ_DONE_INSTANCE_INFO
+  * @no_sleep: do not put the VPU to sleep nor gate its clocks at runtime suspend
+  */
+ struct wave5_vpu_quirks {
+@@ -755,6 +757,7 @@
+ 	u32 bus_idle_status;
+ 	u32 reset_blocks;
+ 	bool has_bridge;
++	bool seq_done_in_cmd_done;
+ 	bool no_sleep;
+ };
+ 

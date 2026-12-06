@@ -1,0 +1,58 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Add a quirk to disable the sleep mode
+
+On some integrations the firmware does not survive the sleep and wake up
+sequence. Add a no_sleep quirk which skips putting the VPU to sleep after
+probe and at system suspend, and skips the corresponding wake up at
+resume. The VPU then simply stays powered and clocked.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -227,6 +227,9 @@
+ 	if (pm_runtime_suspended(dev))
+ 		return 0;
+ 
++	if (vpu->quirks && vpu->quirks->no_sleep)
++		return 0;
++
+ 	if (vpu->irq < 0)
+ 		hrtimer_cancel(&vpu->hrtimer);
+ 
+@@ -241,6 +244,9 @@
+ 	struct vpu_device *vpu = dev_get_drvdata(dev);
+ 	int ret = 0;
+ 
++	if (vpu->quirks && vpu->quirks->no_sleep)
++		return 0;
++
+ 	ret = clk_bulk_prepare_enable(vpu->num_clks, vpu->clks);
+ 	if (ret) {
+ 		dev_err(dev, "Enabling clocks, fail: %d\n", ret);
+@@ -410,7 +416,8 @@
+ 	pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
+ 	pm_runtime_use_autosuspend(&pdev->dev);
+ 	pm_runtime_enable(&pdev->dev);
+-	wave5_vpu_sleep_wake(&pdev->dev, true, NULL, 0);
++	if (!dev->quirks || !dev->quirks->no_sleep)
++		wave5_vpu_sleep_wake(&pdev->dev, true, NULL, 0);
+ 
+ 	return 0;
+ 
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -746,11 +746,13 @@
+  *	is used instead (treated as a supported WAVE521 variant)
+  * @bus_idle_status: if non-zero, value of the bus status registers meaning idle
+  * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
++ * @no_sleep: do not put the VPU to sleep nor gate its clocks at runtime suspend
+  */
+ struct wave5_vpu_quirks {
+ 	u32 product_code;
+ 	u32 bus_idle_status;
+ 	u32 reset_blocks;
++	bool no_sleep;
+ };
+ 
+ struct vpu_device {

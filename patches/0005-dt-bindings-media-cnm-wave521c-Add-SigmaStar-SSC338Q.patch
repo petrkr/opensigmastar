@@ -1,0 +1,100 @@
+From: opensigmastar
+Subject: [PATCH] dt-bindings: media: cnm,wave521c: Add SigmaStar SSC338Q
+
+Add the Wave521 encoder found in the SigmaStar SSC338Q SoC. Unlike the TI
+integration it has no cnm,wave521c fallback, because the firmware and the
+integration differ in several details handled by the driver.
+
+The SoC has an interrupt bridge register bank next to the VPU registers.
+The VPU interrupt does not reach the interrupt controller until the bridge
+is enabled, so the second register range, named "bridge", is required for
+this SoC. The encoder is clocked by two clocks.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/Documentation/devicetree/bindings/media/cnm,wave521c.yaml
++++ b/Documentation/devicetree/bindings/media/cnm,wave521c.yaml
+@@ -15,17 +15,32 @@
+ 
+ properties:
+   compatible:
+-    items:
+-      - enum:
+-          - ti,j721s2-wave521c
+-      - const: cnm,wave521c
++    oneOf:
++      - items:
++          - enum:
++              - ti,j721s2-wave521c
++          - const: cnm,wave521c
++      - const: sstar,ssc338q-wave521
+ 
+   reg:
+-    maxItems: 1
++    minItems: 1
++    items:
++      - description: VPU registers
++      - description:
++          Interrupt bridge registers, placed next to the VPU in the SoC
++          register space. The VPU interrupt reaches the interrupt controller
++          only after the bridge has been enabled.
++
++  reg-names:
++    items:
++      - const: vpu
++      - const: bridge
+ 
+   clocks:
++    minItems: 1
+     items:
+       - description: VCODEC clock
++      - description: Second core clock
+ 
+   interrupts:
+     maxItems: 1
+@@ -48,6 +63,28 @@
+   - reg
+   - clocks
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: sstar,ssc338q-wave521
++    then:
++      properties:
++        reg:
++          minItems: 2
++        clocks:
++          minItems: 2
++      required:
++        - reg-names
++    else:
++      properties:
++        reg:
++          maxItems: 1
++        reg-names: false
++        clocks:
++          maxItems: 1
++
+ additionalProperties: false
+ 
+ examples:
+@@ -59,3 +96,16 @@
+         interrupts = <42>;
+         sram = <&sram>;
+     };
++
++  - |
++    #include <dt-bindings/interrupt-controller/arm-gic.h>
++
++    video-codec@345200 {
++        compatible = "sstar,ssc338q-wave521";
++        reg = <0x345200 0xe00>, <0x2c5200 0x100>;
++        reg-names = "vpu", "bridge";
++        interrupts = <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
++        clocks = <&clks 1>, <&clks 2>;
++        assigned-clocks = <&clks 1>, <&clks 2>;
++        assigned-clock-parents = <&clks 3>, <&clks 4>;
++    };

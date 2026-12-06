@@ -1,0 +1,164 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Add support for an interrupt bridge
+
+On the SigmaStar SSC338Q the VPU interrupt line goes through a small
+bridge register bank. The interrupt never reaches the interrupt
+controller until the bridge interrupt enables are set, and the bridge has
+to be acknowledged for every interrupt.
+
+Add a has_bridge quirk. If set, map the second "bridge" register
+resource, enable the bridge at probe, acknowledge it at the start of the
+interrupt handler and the interrupt thread, and disable it on error and
+removal.
+
+The enable sequence and the interrupt enable values were verified on
+hardware. The meaning of the ACK and RST registers is an assumption:
+ACK is pulsed once per interrupt and RST pulses a sub-block reset, as
+suggested by the observed behaviour, but no documentation is available.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+@@ -209,6 +209,22 @@
+ #define W5_CMD_INIT_ADDR_TASK_BUF0		(W5_REG_BASE + 0x0138)
+ #define W5_CMD_INIT_TASK_BUF_SIZE		(W5_REG_BASE + 0x0178)
+ #define W5_SEC_AXI_PARAM                        (W5_REG_BASE + 0x0180)
++/*
++ * SigmaStar interrupt bridge, 16-bit registers at a 4 byte stride. The meaning
++ * is derived from the vendor behaviour: the interrupt only arrives once
++ * IRQ_EN0/IRQ_EN1 are set (verified), ACK is pulsed once per interrupt (assumed
++ * to be an acknowledge) and RST is a sub-block reset pulse (assumed).
++ */
++#define W5_SS_BRIDGE_IRQ_EN0			0x00
++#define W5_SS_BRIDGE_IRQ_EN1			0x04
++#define W5_SS_BRIDGE_RST			0x84
++#define W5_SS_BRIDGE_MASK			0x88
++#define W5_SS_BRIDGE_ACK			0x8c
++#define W5_SS_BRIDGE_IRQ_EN0_VAL		0x0006
++#define W5_SS_BRIDGE_IRQ_EN1_VAL		0x4040
++#define W5_SS_BRIDGE_RST_BITS			0x00fe
++#define W5_SS_BRIDGE_MASK_ON			0x00fe
++#define W5_SS_BRIDGE_MASK_OFF			0x00ff
+ 
+ /************************************************************************/
+ /* CREATE_INSTANCE - COMMON                                             */
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -47,6 +47,41 @@
+ 	return 0;
+ }
+ 
++static void wave5_vpu_bridge_pulse(struct vpu_device *dev, u32 reg, u16 bits)
++{
++	u16 val = readw(dev->bridge + reg);
++
++	writew(val | bits, dev->bridge + reg);
++	writew(val & ~bits, dev->bridge + reg);
++}
++
++static void wave5_vpu_bridge_ack(struct vpu_device *dev)
++{
++	if (dev->bridge)
++		wave5_vpu_bridge_pulse(dev, W5_SS_BRIDGE_ACK, BIT(0));
++}
++
++/* Mirrors the vendor enable sequence; the values are written, not merged */
++static void wave5_vpu_bridge_enable(struct vpu_device *dev)
++{
++	wave5_vpu_bridge_pulse(dev, W5_SS_BRIDGE_ACK, BIT(0));
++	writew(W5_SS_BRIDGE_MASK_ON, dev->bridge + W5_SS_BRIDGE_MASK);
++	writew(W5_SS_BRIDGE_IRQ_EN0_VAL, dev->bridge + W5_SS_BRIDGE_IRQ_EN0);
++	writew(W5_SS_BRIDGE_IRQ_EN1_VAL, dev->bridge + W5_SS_BRIDGE_IRQ_EN1);
++	wave5_vpu_bridge_pulse(dev, W5_SS_BRIDGE_RST, W5_SS_BRIDGE_RST_BITS);
++}
++
++static void wave5_vpu_bridge_disable(struct vpu_device *dev)
++{
++	if (!dev->bridge)
++		return;
++
++	wave5_vpu_bridge_pulse(dev, W5_SS_BRIDGE_ACK, BIT(0));
++	writew(W5_SS_BRIDGE_MASK_OFF, dev->bridge + W5_SS_BRIDGE_MASK);
++	writew(readw(dev->bridge + W5_SS_BRIDGE_RST) | W5_SS_BRIDGE_RST_BITS,
++	       dev->bridge + W5_SS_BRIDGE_RST);
++}
++
+ static void wave5_vpu_handle_irq(void *dev_id)
+ {
+ 	u32 seq_done;
+@@ -110,6 +145,7 @@
+ {
+ 	struct vpu_device *dev = dev_id;
+ 
++	wave5_vpu_bridge_ack(dev);
+ 	if (wave5_vdi_read_register(dev, W5_VPU_VPU_INT_STS)) {
+ 		wave5_vpu_handle_irq(dev);
+ 		return IRQ_WAKE_THREAD;
+@@ -143,6 +179,7 @@
+ {
+ 	struct vpu_device *dev = container_of(work, struct vpu_device, work);
+ 
++	wave5_vpu_bridge_ack(dev);
+ 	if (wave5_vdi_read_register(dev, W5_VPU_VPU_INT_STS))
+ 		wave5_vpu_handle_irq(dev);
+ }
+@@ -339,6 +376,16 @@
+ 	dev->sram_size = match_data->sram_size;
+ 
+ 	dev->quirks = match_data->quirks;
++	if (dev->quirks && dev->quirks->has_bridge) {
++		dev->bridge = devm_platform_ioremap_resource_byname(pdev, "bridge");
++		if (IS_ERR(dev->bridge)) {
++			ret = dev_err_probe(&pdev->dev, PTR_ERR(dev->bridge),
++					    "Failed to map the bridge registers\n");
++			dev->bridge = NULL;
++			goto err_clk_dis;
++		}
++		wave5_vpu_bridge_enable(dev);
++	}
+ 	dev->product_code = wave5_vdi_read_product_code(dev);
+ 	ret = wave5_vdi_init(&pdev->dev);
+ 	if (ret < 0) {
+@@ -440,6 +487,7 @@
+ 	}
+ 	wave5_vdi_release(&pdev->dev);
+ err_clk_dis:
++	wave5_vpu_bridge_disable(dev);
+ 	clk_bulk_disable_unprepare(dev->num_clks, dev->clks);
+ err_reset_assert:
+ 	reset_control_assert(dev->resets);
+@@ -474,6 +522,7 @@
+ 	mutex_destroy(&dev->hw_lock);
+ 	mutex_destroy(&dev->irq_lock);
+ 	reset_control_assert(dev->resets);
++	wave5_vpu_bridge_disable(dev);
+ 	clk_bulk_disable_unprepare(dev->num_clks, dev->clks);
+ 	wave5_vdi_release(&pdev->dev);
+ 	ida_destroy(&dev->inst_ida);
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -746,12 +746,15 @@
+  *	is used instead (treated as a supported WAVE521 variant)
+  * @bus_idle_status: if non-zero, value of the bus status registers meaning idle
+  * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
++ * @has_bridge: the VPU interrupt is routed through a bridge register bank
++ *	(second "bridge" register resource) which has to be set up and acked
+  * @no_sleep: do not put the VPU to sleep nor gate its clocks at runtime suspend
+  */
+ struct wave5_vpu_quirks {
+ 	u32 product_code;
+ 	u32 bus_idle_status;
+ 	u32 reset_blocks;
++	bool has_bridge;
+ 	bool no_sleep;
+ };
+ 
+@@ -770,6 +773,7 @@
+ 	enum product_id product;
+ 	struct vpu_attr attr;
+ 	struct vpu_buf common_mem;
++	void __iomem *bridge;
+ 	const struct wave5_vpu_quirks *quirks;
+ 	u32 last_performance_cycles;
+ 	u32 sram_size;

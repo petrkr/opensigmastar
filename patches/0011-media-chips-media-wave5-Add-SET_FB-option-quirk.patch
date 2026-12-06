@@ -1,0 +1,50 @@
+From: opensigmastar
+Subject: [PATCH] media: chips-media: wave5: Add a quirk for the SET_FB option register
+
+The SigmaStar firmware expects an additional option word in a register
+of the SET_FB command, which is unused by the other firmware. Add
+a set_fb_option quirk holding the value to write when registering the
+frame buffers of an encoder instance.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -2074,6 +2074,8 @@
+ 	vpu_write_reg(inst->dev, W5_SUB_SAMPLED_ONE_FB_SIZE, sub_sampled_size);
+ 
+ 	vpu_write_reg(inst->dev, W5_PIC_SIZE, pic_size);
++	if (vpu_dev->quirks && vpu_dev->quirks->set_fb_option)
++		vpu_write_reg(inst->dev, W5_CMD_SET_FB_SS_OPTION, vpu_dev->quirks->set_fb_option);
+ 
+ 	/* set stride of luma/chroma for compressed buffer */
+ 	if ((p_enc_info->rotation_angle || p_enc_info->mirror_direction) &&
+--- a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+@@ -225,6 +225,8 @@
+ #define W5_SS_BRIDGE_RST_BITS			0x00fe
+ #define W5_SS_BRIDGE_MASK_ON			0x00fe
+ #define W5_SS_BRIDGE_MASK_OFF			0x00ff
++/* SET_FB option of the SigmaStar flavour of the firmware */
++#define W5_CMD_SET_FB_SS_OPTION                 (W5_REG_BASE + 0x01DC)
+ 
+ /************************************************************************/
+ /* CREATE_INSTANCE - COMMON                                             */
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -746,6 +746,7 @@
+  *	is used instead (treated as a supported WAVE521 variant)
+  * @bus_idle_status: if non-zero, value of the bus status registers meaning idle
+  * @reset_blocks: if non-zero, blocks written to RESET_REQ instead of all
++ * @set_fb_option: if non-zero, value of the extra SET_FB option register
+  * @has_bridge: the VPU interrupt is routed through a bridge register bank
+  *	(second "bridge" register resource) which has to be set up and acked
+  * @seq_done_in_cmd_done: SET_PARAM/INIT_SEQ completion is reported in
+@@ -756,6 +757,7 @@
+ 	u32 product_code;
+ 	u32 bus_idle_status;
+ 	u32 reset_blocks;
++	u32 set_fb_option;
+ 	bool has_bridge;
+ 	bool seq_done_in_cmd_done;
+ 	bool no_sleep;

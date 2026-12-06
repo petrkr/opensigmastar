@@ -38,3 +38,11 @@ endif
 ifeq ($(OSM_JPE),own)
 mhal-y += mhal_jpe_own.o
 endif
+
+# mhal VENC shim / own implementation (make VENC=shim|own, scripts/relink.py --venc)
+ifeq ($(OSM_VENC),shim)
+mhal-y += mhal_venc_shim.o
+endif
+ifeq ($(OSM_VENC),own)
+mhal-y += mhal_venc_own.o
+endif

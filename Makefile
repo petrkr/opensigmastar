@@ -19,6 +19,8 @@ VIF ?= vendor
 SCL ?= own
 # mhal JPE (JPEG encoder behind MHAL_JPE_*): vendor, shim (forwards and logs) or own (kernel/blobs/mhal_jpe_own.c), see scripts/relink.py --jpe
 JPE ?= own
+# mhal VENC (H.264/H.265 encoder behind MHAL_MFE_*/MHAL_MHE_*): vendor, shim (forwards and logs) or own (kernel/blobs/mhal_venc_own.c), see scripts/relink.py --venc
+VENC ?= vendor
 
 # Kernel source and build tree for the board DTS (dtc from the build tree)
 KSRC ?= $(KDIR)/source
@@ -29,12 +31,12 @@ all: modules
 
 relink:
 	for b in $(BLOBS); do \
-		$(PYTHON) scripts/relink.py --map kernel/compat/redefine.map --symvers $(KDIR)/Module.symvers --extra-exports scripts/relink.exports --cmdq $(CMDQ) --vif $(VIF) --scl $(SCL) --jpe $(JPE) \
+		$(PYTHON) scripts/relink.py --map kernel/compat/redefine.map --symvers $(KDIR)/Module.symvers --extra-exports scripts/relink.exports --cmdq $(CMDQ) --vif $(VIF) --scl $(SCL) --jpe $(JPE) --venc $(VENC) \
 			$(VENDOR)/$$b.ko $$(basename $$b) kernel/blobs || exit 1; \
 	done
 
 modules: relink
-	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel OSM_BLOBS="$(BLOB_NAMES)" OSM_CMDQ="$(CMDQ)" OSM_VIF="$(VIF)" OSM_SCL="$(SCL)" OSM_JPE="$(JPE)" modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel OSM_BLOBS="$(BLOB_NAMES)" OSM_CMDQ="$(CMDQ)" OSM_VIF="$(VIF)" OSM_SCL="$(SCL)" OSM_JPE="$(JPE)" OSM_VENC="$(VENC)" modules
 	$(PYTHON) scripts/patch_mhal_riu.py kernel/blobs/mhal.ko
 
 dtb: $(DTB)

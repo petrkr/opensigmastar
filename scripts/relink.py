@@ -79,6 +79,18 @@ JPE_CUT = (
     'MHAL_JPE_QueryBufSize', 'MHAL_JPE_SetParam',
 )
 
+# mhal VENC cut (--venc): the 15 MHAL_MFE_* (H.264) and 15 MHAL_MHE_* (H.265)
+# entry points that mi_venc imports, plus the two EncodeCancel that it does not;
+# all are thin forwards to MHAL_VENC_Wrapper_* and nothing inside mhal calls
+# them. kernel/blobs/mhal_venc_*.c has the prototypes
+VENC_FUNCS = (
+    'CheckInstanceStatus', 'CreateDevice', 'CreateInstance', 'DestroyDevice',
+    'DestroyInstance', 'EncodeAddOutBuff', 'EncodeCancel', 'EncodeFrameDone',
+    'EncodeOneFrame', 'GetDevConfig', 'GetEngStatus', 'GetParam', 'IsrProc',
+    'QueryBufSize', 'SetDevConfig', 'SetParam',
+)
+VENC_CUT = tuple('MHAL_%s_%s' % (c, f) for c in ('MFE', 'MHE') for f in VENC_FUNCS)
+
 REMOVE = ('.gnu.linkonce.this_module', '.modinfo', '__versions',
           '__ksymtab', '__ksymtab_gpl', '__ksymtab_strings', '.pv_table')
 
@@ -352,6 +364,12 @@ def main():
                     'code gets the aliases __vendor_<name>, kernel/blobs/'
                     'mhal_jpe_shim.c defines them and forwards; own: undefined, '
                     'kernel/blobs/mhal_jpe_own.c implements them')
+    ap.add_argument('--venc', choices=('vendor', 'shim', 'own'), default='vendor',
+                    help='mhal only: keep the blob VENC (H.264/H.265) implementation '
+                    '(vendor); shim: the VENC_CUT entry points become undefined and the '
+                    'blob code gets the aliases __vendor_<name>, kernel/blobs/'
+                    'mhal_venc_shim.c defines them and forwards; own: undefined, '
+                    'kernel/blobs/mhal_venc_own.c implements them')
     ap.add_argument('--objcopy', default=os.environ.get('CROSS_COMPILE', '') + 'objcopy')
     a = ap.parse_args()
 
@@ -422,6 +440,16 @@ def main():
                                    (s, elf.names[defined[s][0]], defined[s][1]))
             elf.undefine(s)
         exports = [s for s in exports if s not in JPE_CUT]
+    if a.name == 'mhal' and a.venc != 'vendor':
+        defined = {n: (ndx, v) for _, n, v, _, _, ndx in elf.symbols() if ndx != SHN_UNDEF}
+        for s in VENC_CUT:
+            if s not in defined:
+                sys.exit('%s: no %s' % (a.ko, s))
+            if a.venc == 'shim':
+                cmdq_rename.append('__vendor_%s=%s:%#x,global,function' %
+                                   (s, elf.names[defined[s][0]], defined[s][1]))
+            elf.undefine(s)
+        exports = [s for s in exports if s not in VENC_CUT]
     pats = []
     if a.name == 'mhal' and a.vif == 'own':
         pats += [(b'sstar,vif\0', b'osm,novif\0'), (b'sstar,csi\0', b'osm,nocsi\0')]
@@ -429,6 +457,9 @@ def main():
         # the blob's JPE platform driver must not bind (mhal_jpe_own.c drives the
         # hardware), same length as the original
         pats += [(b'sstar,cedric-jpe\0', b'osm,nojpe-nobind\0')]
+    if a.name == 'mhal' and a.venc == 'own':
+        # same for the blob's VENC platform driver (mhal_venc_own.c drives the VPU)
+        pats += [(b'sstar,venc\0', b'osm,novenc\0')]
     if pats:
         # the blob drivers of the vif and csi nodes must not bind: mhal_vif_own.c
         # drives the hardware. The compatible strings in the match tables (char

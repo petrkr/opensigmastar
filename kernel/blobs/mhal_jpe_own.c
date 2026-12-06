@@ -21,10 +21,18 @@
  *    interrupt handler of its own: MHAL_JPE_GetEngStatus, called by mi_venc's shared
  *    handler, does the whole service sequence.
  *
- * Supported input: packed YUYV 4:2:2, any size the checks in MHAL_JPE_EncodeOneFrame
- * allow. The engine works on the aligned size (width to 16, height to 8) and crops the
- * padding itself; the input stride is ALIGN(width, 16) * 2 bytes. Everything else warns
- * and fails the frame.
+ * Supported input: packed YUYV 4:2:2 or semi-planar NV12 (4:2:0, SOF0 sampling 0x22), any size the
+ * checks in MHAL_JPE_EncodeOneFrame allow (w%8, h%2, max 3840x2176; the checks are those of mi_venc,
+ * the real hardware limits for NV12 are untested). The engine works on the aligned size (width to 16,
+ * height to 8 for YUYV and 16 for NV12) and crops the padding itself. Stride: ALIGN(width, 16) * 2 bytes
+ * for YUYV (no stride register found), any multiple of 16 >= ALIGN(width, 16) for NV12, equal for both
+ * planes (register 0xbc = pitch / 16 in both bytes; mi_sys/SCL gives ALIGN(width, 32)). NV12 is recognized by a
+ * second plane address in the job (+0x40) while the SetParam format word is not YUYV's 2. Everything
+ * else warns and fails the frame.
+ *
+ * Module parameter jpeown_cpu: 1 programs and fires the frame with direct register writes (no CMDQ
+ * for reset, tables and frame program; only the JPE_TRIG wait and the done mark stay in the CMDQ
+ * stream), 2 uses no CMDQ command at all.
  *
  * Part of the proprietary-tainted mhal module: no GPL-only kernel symbols.
  */
@@ -56,6 +64,11 @@ extern unsigned int CamIrqOfParseAndMap(struct device_node *np, int index);
 static int jpeown_log;
 static int jpeown_tail = 1;	/* reset the engine after a frame (0: leave it to the next frame) */
 module_param(jpeown_tail, int, 0644);
+/* how a frame is started: 0 = everything through the CMDQ stream (as the vendor), 1 = reset, tables,
+ * frame program and trigger written by the CPU (RIU) in EncodeOneFrame, only the JPE_TRIG wait and the
+ * done mark stay in the CMDQ stream, 2 = no CMDQ commands at all (the interrupt must come from the engine) */
+static int jpeown_cpu;
+module_param(jpeown_cpu, int, 0644);
 static int jpeown_clkon = 1;	/* keep the clock on between frames */
 module_param(jpeown_clkon, int, 0644);
 /* debug log in memory (printk is useless in a storm): cat /sys/module/mhal/parameters/jpelog */
@@ -203,6 +216,9 @@ struct jpe_inst {
 	void *iface;
 	u32 hdr_len, total, out_size;
 	u32 start_w;
+	u32 fmt;			/* SetParam 0x80020001 format word (informative) */
+	bool nv12;
+	u32 stride;
 };
 
 static struct jpe_dev *g_dev;
@@ -221,9 +237,9 @@ static u8 *put16(u8 *p, u16 v)
 	return p;
 }
 
-/* JPEG header: SOI, JFIF, a 15 byte application marker (zeros), DQT x2, SOF0 (4:2:2),
+/* JPEG header: SOI, JFIF, a 15 byte application marker (zeros), DQT x2, SOF0 (4:2:2, 4:2:0 for NV12),
  * DHT x4, SOS. Returns the length (640 bytes for the standard tables). */
-static u32 make_header(u8 *buf, const struct jpe_inst *in, const u8 qt[2][64])
+static u32 make_header(u8 *buf, const struct jpe_inst *in, const u8 qt[2][64], bool nv12)
 {
 	static const u8 jfif[] = { 'J', 'F', 'I', 'F', 0, 1, 1, 2, 0, 0x76, 0, 0x76, 0, 0 };
 	u8 *p = buf;
@@ -250,7 +266,7 @@ static u32 make_header(u8 *buf, const struct jpe_inst *in, const u8 qt[2][64])
 	p = put16(p, in->height);
 	p = put16(p, in->width);
 	*p++ = 3;
-	p = put(p, "\x01\x21\x00\x02\x11\x01\x03\x11\x01", 9);
+	p = put(p, nv12 ? "\x01\x22\x00\x02\x11\x01\x03\x11\x01" : "\x01\x21\x00\x02\x11\x01\x03\x11\x01", 9);
 	for (t = 0; t < 4; t++) {
 		const u8 *bits = (t & 1) ? ac_bits[t >> 1] : dc_bits[t >> 1];
 		const u8 *val = (t & 1) ? ac_val[t >> 1] : (const u8 *)"\0\1\2\3\4\5\6\7\10\11\12\13";
@@ -512,6 +528,7 @@ int MHAL_JPE_SetParam(struct jpe_inst *in, u32 type, u32 *p)
 		if (p && p[0] == 0x14 && p[1] == 1) {
 			in->width = p[2];
 			in->height = p[3];
+			in->fmt = p[4];
 		}
 		return E_OK;
 	case 0x80020003:		/* quality: {0xb0, 1, 9 = one value | 10 = per table, ...} */
@@ -554,15 +571,41 @@ int MHAL_JPE_GetParam(struct jpe_inst *in, u32 type, u32 *p)
 }
 EXPORT_SYMBOL(MHAL_JPE_GetParam);
 
-/* queue the command stream of one frame: reset, tables, frame program */
-static int queue_frame(struct jpe_inst *in, u32 in_addr, u32 out_addr, u32 out_size,
-		       const u8 qt[2][64])
+/* one register write of the frame program: CMDQ command or direct RIU write (CMDQ address
+ * offset off = 2 * register index) */
+static void e_wr(struct jpe_inst *in, u32 off, u16 v)
 {
-	void *q = in->iface;
+	if (jpeown_cpu)
+		wr(off / 2, v);
+	else
+		q_wr(in->iface, R(off), v);
+}
+
+/* wait until (reg & mask) == val; false on timeout (CPU mode only) */
+static bool e_poll(struct jpe_inst *in, u32 off, u16 val, u16 mask)
+{
+	int n;
+
+	if (!jpeown_cpu) {
+		q_poll(in->iface, R(off), val, mask, 1);
+		return true;
+	}
+	for (n = 0; n < 2000; n++) {
+		if ((rd(off / 2) & mask) == (val & mask))
+			return true;
+		udelay(1);
+	}
+	return false;
+}
+
+/* queue (or, with jpeown_cpu, execute) the first half of the frame: reset, tables, frame program */
+static int queue_frame(struct jpe_inst *in, u32 in_addr, u32 chroma_addr, u32 out_addr,
+		       u32 out_size, const u8 qt[2][64])
+{
 	u32 start_w = (out_addr + in->hdr_len) >> 2;
 	u32 end_w = (out_addr + out_size - 1) >> 2;
 	struct { u32 addr; u32 val; } m[41];
-	u32 aw = ALIGN(in->width, 16), ah = ALIGN(in->height, 8);
+	u32 aw = ALIGN(in->width, 16), ah = ALIGN(in->height, in->nv12 ? 16 : 8);
 	int n = 0, i, t, k;
 
 	/* the first words are packed (addr, val) of the 16 bit registers */
@@ -582,18 +625,18 @@ static int queue_frame(struct jpe_inst *in, u32 in_addr, u32 out_addr, u32 out_s
 	M(0x3a, 0x07ff);
 	M(0x02, aw);
 	M(0x04, ah);
-	M(0xbc, (aw / 16) * 0x101);
+	M(0xbc, ((in->nv12 ? in->stride : aw) / 16) * 0x101);	/* NV12: line pitch in 16 byte units, both planes */
 	M(0xc4, 0);
 	M(0xc6, ((ah - in->height) << 12) | ((aw - in->width) << 8));	/* padding to crop */
 	M(0xf8, 0);
 	M(0xfa, 0);
-	M(0x00, 0x000a);
+	M(0x00, in->nv12 ? 0x0002 : 0x000a);	/* bit 3: packed 4:2:2 input */
 	M(0xbe, 0x0104);
 	M(0x30, 0x80fc);
 	M(0x0c, (in_addr >> 8) & 0xffff);	/* input address in 256 byte units */
 	M(0x0e, in_addr >> 24);
-	M(0x14, 0);
-	M(0x16, 0);
+	M(0x14, in->nv12 ? (chroma_addr >> 8) & 0xffff : 0);	/* NV12: chroma plane */
+	M(0x16, in->nv12 ? chroma_addr >> 24 : 0);
 	M(0x6e, 0);
 	M(0x70, 0);
 	M(0xc2, 0x8001);
@@ -607,42 +650,52 @@ static int queue_frame(struct jpe_inst *in, u32 in_addr, u32 out_addr, u32 out_s
 	M(0xbe, 0x0104);
 	M(0xd4, 0x3f00);
 	M(0x44, 0x07fe);
-	M(0x00, 0x000b);		/* bit 0 starts the encoder */
+	M(0x00, in->nv12 ? 0x0003 : 0x000b);	/* bit 0 starts the encoder */
 #undef M
 
 	in->start_w = start_w;
 	in->out_size = out_size;
-	if (q_chk(q, 0x2b7) <= 0)
-		return -1;
-	/* wait until the CPU served the previous frame (jpe_service clears the done mark 0x40):
-	 * the reset below would zero the write pointers it still has to read */
-	q_poll(q, R(0x40), 0, 1, 1);
-	q_wr(q, R(0x4c), 0);
-	q_wr(q, R(0x3a), 0x7ff);
-	q_wr(q, R(0x46), 0x7ff);
-	q_wr(q, R(0x00), 0x9);
+	if (!jpeown_cpu) {
+		if (q_chk(in->iface, 0x2b7) <= 0)
+			return -1;
+		/* wait until the CPU served the previous frame (jpe_service clears the done mark 0x40):
+		 * the reset below would zero the write pointers it still has to read */
+		q_poll(in->iface, R(0x40), 0, 1, 1);
+	}
+	e_wr(in, 0x4c, 0);
+	e_wr(in, 0x3a, 0x7ff);
+	e_wr(in, 0x46, 0x7ff);
+	e_wr(in, 0x00, 0x9);
 	for (i = 0; i < 5; i++)
-		q_wr(q, R(0x00), 0x8);
-	q_wr(q, R(0x00), 0xa);
-	q_wr(q, R(0x06), 1);
+		e_wr(in, 0x00, 0x8);
+	e_wr(in, 0x00, 0xa);
+	e_wr(in, 0x06, 1);
 	/* quantization tables: entry = column major position, luma 0..63, chroma 64..127 */
 	for (t = 0; t < 2; t++) {
 		for (k = 0; k < 64; k++) {
 			u16 idx = t * 64 + k;
 			u16 v = qt[t][(k % 8) * 8 + k / 8];
 
-			q_wr(q, R(0x94), v);
-			q_wr(q, R(0x92), (idx << 8) | 1);
-			q_wr(q, R(0x90), 0x1000);
-			q_poll(q, R(0x92), (idx << 8) | 5, 3, 1);
-			q_wr(q, R(0x92), (idx << 8) | 3);
+			e_wr(in, 0x94, v);
+			e_wr(in, 0x92, (idx << 8) | 1);
+			e_wr(in, 0x90, 0x1000);
+			if (!e_poll(in, 0x92, (idx << 8) | 5, 3)) {
+				pr_warn("jpe: quantization table write %u timed out\n", idx);
+				return -1;
+			}
+			e_wr(in, 0x92, (idx << 8) | 3);
 		}
 	}
-	q_wr(q, R(0x58), 0);
-	q_wr(q, R(0x06), 0x41);
+	e_wr(in, 0x58, 0);
+	e_wr(in, 0x06, 0x41);
+	if (jpeown_cpu) {
+		for (i = 0; i < n; i++)
+			wr((m[i].addr - 0x162000) / 2, m[i].val);
+		return 0;
+	}
 	for (i = 0; i < n; i++)
 		m[i].val &= 0xffff;
-	if (q_multi(q, m, n) != n)
+	if (q_multi(in->iface, m, n) != n)
 		return -1;
 	return 0;
 }
@@ -652,9 +705,12 @@ int MHAL_JPE_EncodeOneFrame(struct jpe_inst *in, const u32 *job)
 	TR("MHAL_JPE_EncodeOneFrame %p\n", in);
 	u8 qt[2][64];
 	u8 *hdr;
-	u64 ina, outa;
-	u32 stride, osz;
+	u64 ina, outa, cha;
+	u32 stride, osz, cstride;
 	void *ova;
+	bool nv12;
+	unsigned long flags;
+	int tries;
 
 	if (!in || !job)
 		return E_NULL;
@@ -663,39 +719,77 @@ int MHAL_JPE_EncodeOneFrame(struct jpe_inst *in, const u32 *job)
 	/* job: +0x10 CMDQ interface, +0x18 pixel format (0 = YUYV), +0x28 input address,
 	 * +0x3c stride, +0x68 output MIU address, +0x70 output kernel address, +0x78 size */
 	ina = ((const u64 *)job)[0x28 / 8];
+	cha = ((const u64 *)job)[0x40 / 8];
+	cstride = job[0x54 / 4];
 	outa = ((const u64 *)job)[0x68 / 8];
 	ova = (void *)job[0x70 / 4];
 	osz = job[0x78 / 4];
 	stride = job[0x3c / 4];
 	in->iface = (void *)job[0x10 / 4];
-	if (!in->iface || !ina || !ova || !outa || job[0x18 / 4] != 0 || (ina & 0xff) ||
-	    (outa & 0xf) || osz < 0x1000) {
-		pr_warn("jpe: bad job: iface %p fmt %u in %llx out %llx\n", in->iface,
-			job[0x18 / 4], ina, outa);
+	/* NV12 = a second plane address in the job (+0x40); packed YUYV has none (and the SetParam format
+	 * word is 2 for it, 0 = the create-time default otherwise) */
+	nv12 = cha && in->fmt != 2;
+	if ((!in->iface && jpeown_cpu != 2) || !ina || !ova || !outa || job[0x18 / 4] != 0 || (ina & 0xff) ||
+	    (outa & 0xf) || osz < 0x1000 || (nv12 && ((cha & 0xff) || cha >> 32))) {
+		pr_warn("jpe: bad job: iface %p fmt %u in %llx chroma %llx out %llx\n", in->iface,
+			job[0x18 / 4], ina, cha, outa);
 		return E_INVAL;
 	}
 	if (!in->width || !in->height || in->width > 3840 || in->height > 2176 ||
-	    (in->width % 8) || (in->height % 2) || stride != ALIGN(in->width, 16) * 2) {
-		pr_warn_ratelimited("jpe: unsupported frame %ux%u stride %u (YUYV, w%%8, h%%2, max 3840x2176)\n",
-				    in->width, in->height, stride);
+	    (in->width % 8) || (in->height % 2) ||
+	    (nv12 ? (stride < ALIGN(in->width, 16) || (stride % 16) || cstride != stride) : stride != ALIGN(in->width, 16) * 2)) {
+		pr_warn_ratelimited("jpe: unsupported frame %ux%u stride %u/%u %s (w%%8, h%%2, max 3840x2176, stride = ALIGN(w,16) x 2, NV12 >= ALIGN(w,16))\n",
+				    in->width, in->height, stride, cstride, nv12 ? "NV12" : "YUYV");
 		return E_INVAL;
 	}
 	make_qtable(qt[0], qbase[0], in->qy);
 	make_qtable(qt[1], qbase[1], in->qc);
 	hdr = ova;
-	in->hdr_len = make_header(hdr, in, qt);
+	in->nv12 = nv12;
+	in->stride = stride;
+	in->hdr_len = make_header(hdr, in, qt, nv12);
 	CamOsMemFlush(hdr, in->hdr_len);
 
 	clk_power(in->dev, true);
 	in->done = in->err = false;
 	in->busy = true;
+	if (jpeown_cpu) {
+		/* the engine runs one frame at a time: wait until the previous one is served (jpe_service
+		 * resets the engine in the interrupt), then program it with irqs off */
+		for (tries = 0; tries < 200; tries++) {
+			spin_lock_irqsave(&in->dev->slock, flags);
+			if (!in->dev->cnt)
+				break;
+			spin_unlock_irqrestore(&in->dev->slock, flags);
+			usleep_range(500, 1000);
+		}
+		if (tries == 200) {
+			pr_warn("jpe: engine still busy\n");
+			in->busy = false;
+			clk_idle_off(in->dev);
+			return E_INVAL;
+		}
+		in->dev->fifo[in->dev->head % JPE_FIFO] = in;
+		in->dev->cnt = 1;
+		in->dev->head %= JPE_FIFO;
+		if (queue_frame(in, (u32)ina, (u32)cha, (u32)outa, osz, qt)) {
+			in->dev->cnt = 0;
+			spin_unlock_irqrestore(&in->dev->slock, flags);
+			pr_warn("jpe: direct programming failed\n");
+			in->busy = false;
+			clk_idle_off(in->dev);
+			return E_INVAL;
+		}
+		spin_unlock_irqrestore(&in->dev->slock, flags);
+		return E_OK;
+	}
 	if (!fifo_push(in->dev, in)) {
 		pr_warn("jpe: too many frames in flight\n");
 		in->busy = false;
 		clk_idle_off(in->dev);
 		return E_INVAL;
 	}
-	if (queue_frame(in, (u32)ina, (u32)outa, osz, qt)) {
+	if (queue_frame(in, (u32)ina, (u32)cha, (u32)outa, osz, qt)) {
 		pr_warn("jpe: command queue failed\n");
 		fifo_remove(in->dev, in);	/* it is the tail */
 		in->busy = false;
@@ -713,7 +807,11 @@ int MHAL_JPE_BarrierOneFrame(struct jpe_inst *in, void *unused)
 	void *q;
 	int tries;
 
-	if (!in || !in->iface)
+	if (!in)
+		return E_NULL;
+	if (jpeown_cpu == 2)
+		return E_OK;
+	if (!in->iface)
 		return E_NULL;
 	q = in->iface;
 	for (tries = 100; tries; tries--)

@@ -26,6 +26,8 @@
 #             is part of mhal, parameters mhal.ntrace=N, mhal.dump)
 #        ISPBIN = ISP tuning bin for V4L2=1, relative to /lib/firmware
 #             (default sstar/imx415.bin, empty = none)
+#        MMA_SZ = vendor MMA heap size taken from CMA (default 0x9E9C000;
+#             smaller leaves CMA for in-tree drivers, e.g. wave5)
 
 D=${1:-.}
 FW=${FW:-/lib/firmware/sstar}
@@ -48,7 +50,7 @@ loadonce() {
 }
 
 load osm_compat
-load osm_sstar mma_heap=mma_heap_name0,miu=0,sz=0x9E9C000
+load osm_sstar mma_heap=mma_heap_name0,miu=0,sz=${MMA_SZ:-0x9E9C000}
 case ${CMDQ:-vendor} in
 vendor | shim) ;;
 own) load osm_cmdq $CMDQ_ARGS ;;
@@ -88,7 +90,7 @@ esac
 
 if [ "${V4L2:-0}" = 1 ]; then
 	for n in mc videodev videobuf2-common videobuf2-memops videobuf2-v4l2 \
-		videobuf2-vmalloc; do
+		videobuf2-vmalloc videobuf2-dma-contig; do
 		loadonce $n
 	done
 	load osm_isp

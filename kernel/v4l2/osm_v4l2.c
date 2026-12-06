@@ -3,13 +3,14 @@
  * V4L2 capture device for the SSC338Q camera pipeline.
  *
  * This module is only the V4L2/videobuf2 front: one video node,
- * NV12 1920x1080, vb2 vmalloc buffers filled by a kernel thread from the
+ * NV12 1920x1080, vb2 dma-contig buffers filled by a kernel thread from the
  * backend (osm_pipe: sensor -> VIF -> VPE ISP + SCL over the vendor MI
  * modules). The front uses GPL-only symbols and therefore must not link to
  * any module that uses the proprietary vendor modules; the backend
  * registers itself through osm_v4l2_register() (see osm_v4l2.h).
  */
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/kthread.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -22,14 +23,20 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
+#include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
-#include <media/videobuf2-vmalloc.h>
 #include "osm_v4l2.h"
 
 #define OSM_WIDTH	1920
 #define OSM_HEIGHT	1080
 #define OSM_FPS		20
 #define OSM_SIZE	(OSM_WIDTH * OSM_HEIGHT * 3 / 2)
+/*
+ * Buffer length of the NV12 node: the payload is OSM_SIZE, but the mainline
+ * wave5 encoder wants 16 aligned rows (1088) and vb2 rejects a DMABUF
+ * smaller than that plane length on import.
+ */
+#define OSM_NV12_BUFSIZE	(OSM_WIDTH * ALIGN(OSM_HEIGHT, 16) * 3 / 2)
 /* Node slots: one capture node per VPE output port. */
 #define OSM_NPORTS	1
 
@@ -142,15 +149,15 @@ static int osm_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
 			   struct device *alloc_devs[])
 {
 	if (*nplanes)
-		return sizes[0] < OSM_SIZE ? -EINVAL : 0;
+		return sizes[0] < OSM_NV12_BUFSIZE ? -EINVAL : 0;
 	*nplanes = 1;
-	sizes[0] = OSM_SIZE;
+	sizes[0] = OSM_NV12_BUFSIZE;
 	return 0;
 }
 
 static int osm_buf_prepare(struct vb2_buffer *vb)
 {
-	if (vb2_plane_size(vb, 0) < OSM_SIZE)
+	if (vb2_plane_size(vb, 0) < OSM_NV12_BUFSIZE)
 		return -EINVAL;
 	vb2_set_plane_payload(vb, 0, OSM_SIZE);
 	return 0;
@@ -424,7 +431,7 @@ static void osm_fill_fmt(struct v4l2_pix_format *p)
 	p->pixelformat = V4L2_PIX_FMT_NV12;
 	p->field = V4L2_FIELD_NONE;
 	p->bytesperline = OSM_WIDTH;
-	p->sizeimage = OSM_SIZE;
+	p->sizeimage = OSM_NV12_BUFSIZE;
 	p->colorspace = V4L2_COLORSPACE_REC709;
 }
 
@@ -591,7 +598,13 @@ static int osm_init_node(struct osm_dev *d, int idx, int nr)
 	q->drv_priv = n;
 	q->buf_struct_size = sizeof(struct osm_buf);
 	q->ops = &osm_vb2_ops;
-	q->mem_ops = &vb2_vmalloc_memops;
+	/*
+	 * The NV12 node is physically contiguous so that the frames can be
+	 * exported and imported by the wave5 encoder (no IOMMU). The buffers are
+	 * coherent (uncached) mappings, so the CPU copy done by the thread is in
+	 * RAM when userspace or the VPU reads it, no explicit cache sync needed.
+	 */
+	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->min_queued_buffers = 1;
 	q->lock = &n->lock;
@@ -633,6 +646,10 @@ static int __init osm_v4l2_init(void)
 		ret = PTR_ERR(d->pdev);
 		goto err_free;
 	}
+	ret = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(32));
+	if (ret)
+		goto err_pdev;
+	vb2_dma_contig_set_max_seg_size(&d->pdev->dev, UINT_MAX);
 	strscpy(d->v4l2.name, "osm_v4l2", sizeof(d->v4l2.name));
 	ret = v4l2_device_register(&d->pdev->dev, &d->v4l2);
 	if (ret)

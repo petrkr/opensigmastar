@@ -10,10 +10,10 @@ PYTHON ?= python3
 # mhal CMDQ: vendor (blob implementation), shim (forwards to the blob and logs),
 # own (osm_cmdq is the engine driver), see kernel/blobs/mhal_cmdq_shim.c and
 # kernel/cmdq/osm_cmdq_drv.c
-CMDQ ?= vendor
+CMDQ ?= own
 # mhal VIF/CSI: vendor (blob implementation), shim (forwards to the blob and logs),
 # own (kernel/blobs/mhal_vif_own.c), see scripts/relink.py --vif
-VIF ?= vendor
+VIF ?= own
 # mhal SCL (scaler behind MHalVpe*Scl*): vendor, shim (forwards and logs) or own
 # (kernel/blobs/mhal_scl_own.c), see scripts/relink.py --scl
 SCL ?= own

@@ -21,7 +21,7 @@
 #             needs the in-tree media modules in the module dir and
 #             $FW/imx415.bin, default 0). Do not run a userspace MI
 #             application at the same time.
-#        CMDQ = vendor (default) | shim | own: must match the CMDQ= the
+#        CMDQ = own (default) | vendor | shim: must match the CMDQ= the
 #             modules were built with (osm-build, make CMDQ=); own loads
 #             osm_cmdq before mhal, CMDQ_ARGS = its module parameters (shim
 #             is part of mhal, parameters mhal.ntrace=N, mhal.dump)
@@ -52,7 +52,7 @@ loadonce() {
 
 load osm_compat
 load osm_sstar mma_heap=mma_heap_name0,miu=0,sz=${MMA_SZ:-0x9E9C000}
-case ${CMDQ:-vendor} in
+case ${CMDQ:-own} in
 vendor | shim) ;;
 own) load osm_cmdq $CMDQ_ARGS ;;
 *) die "CMDQ must be vendor, shim or own" ;;

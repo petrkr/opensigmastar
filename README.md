@@ -68,8 +68,8 @@ Which implementation exists for each part of the camera stack; the
 | Component | Vendor blob | Mainline | Own (this repo) | Default |
 |---|---|---|---|---|
 | IMX415 sensor | `sensor_imx415_mipi` | `imx415` (3840x2160@20 linear) | `osm_snr_v4l2` glue for the mainline driver | mainline |
-| CSI / VIF | `mhal` | - | `VIF=own` (4-lane only) | vendor |
-| CMDQ engines | `mhal` | - | `CMDQ=own` (`osm_cmdq`) | vendor |
+| CSI / VIF | `mhal` | - | `VIF=own` (4-lane only) | own |
+| CMDQ engines | `mhal` | - | `CMDQ=own` (`osm_cmdq`) | own |
 | SCL scaler | `mhal` | - | `SCL=own` (partial, see below) | own |
 | ISP, IQ, AE/AWB | `mhal`, `mi_vpe` | - | - (`osm_isp` only loads the tuning bin) | vendor |
 | JPE (JPEG encoder) | `mhal`, `mi_venc` | - | `JPE=own` (YUYV, any size mi_venc accepts) | own |
@@ -91,7 +91,7 @@ that option on the camera.
 
 | Module (blob size) | Purpose | Status | Current use |
 |---|---|---|---|
-| `mhal` (1.69 MB) | All hardware drivers: CSI/VIF, ISP + IQ + AE/AWB, scaler, LDC, DIP, GOP, JPE and VENC host, CMDQ, display, audio, sensor registry | Loaded as-is by default; partly replaced via relink cuts (the code stays inside `mhal.ko`): CMDQ (`CMDQ=own`, passes), VIF + CSI (`VIF=own`, passes, 4-lane CSI only), SCL (`SCL=own`, partial: 4K input only, outputs any even size from 1:1 to 6:1 down-scale per axis (1:1 only in both axes); ports 0, 1 and 2 alone, port 0 + port 1, port 0 + port 2 and ports 0 + 1 + 2 (port 2 behind port 1), NV12 or YUYV, pass; default), JPE (`JPE=own`, passes, YUYV, any size mi_venc accepts (width multiple of 8, even height, up to 3840x2176); default; `JPE=shim` logging shim) | Every stage; ISP, AE/AWB and VENC stay vendor |
+| `mhal` (1.69 MB) | All hardware drivers: CSI/VIF, ISP + IQ + AE/AWB, scaler, LDC, DIP, GOP, JPE and VENC host, CMDQ, display, audio, sensor registry | Loaded as-is by default; partly replaced via relink cuts (the code stays inside `mhal.ko`): CMDQ (`CMDQ=own`, passes, default), VIF + CSI (`VIF=own`, passes, 4-lane CSI only, default), SCL (`SCL=own`, partial: 4K input only, outputs any even size from 1:1 to 6:1 down-scale per axis (1:1 only in both axes); ports 0, 1 and 2 alone, port 0 + port 1, port 0 + port 2 and ports 0 + 1 + 2 (port 2 behind port 1), NV12 or YUYV, pass; default), JPE (`JPE=own`, passes, YUYV, any size mi_venc accepts (width multiple of 8, even height, up to 3840x2176); default; `JPE=shim` logging shim) | Every stage; ISP, AE/AWB and VENC stay vendor |
 | `mi_common` (11 KB) | `MI_DEVICE_*` register helper, char device/proc glue | Loaded as-is | Dependency of all `mi_*` |
 | `mi_sys` (479 KB) | Buffer pools, port binding, PTS/FRC, CMDQ service | Loaded as-is | Used by `osm_pipe` (`MI_SYS_*`) and by userspace via ioctl |
 | `mi_sensor` (30 KB) | `MI_SNR_*` over the `MHal_SNR_*` sensor layer | Loaded as-is | Used by `osm_pipe` (`MI_SNR_*`); dependency of `mi_vif`/`mi_vpe` |

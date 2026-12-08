@@ -108,6 +108,10 @@ struct osm_dev {
 	struct v4l2_ctrl_handler hdl;	/* image controls (all NV12 nodes) */
 	struct v4l2_ctrl *c_auto, *c_exp, *c_gain, *c_bias, *c_plf;
 	s32 exp_set, gain_set;	/* values for the fixed modes, 100 us / 1024 = 1x */
+	struct v4l2_ctrl *c_awb, *c_red, *c_blue, *c_temp, *c_bright, *c_contrast, *c_sat;
+	bool wb_ct;		/* the last manual white balance was a temperature */
+	s32 wb_mode;		/* mode the ISP runs in (enum osm_wb_mode) */
+	s32 red_set, blue_set;	/* manual gains (the volatile controls keep no cur value) */
 	struct mutex be_lock;		/* backend (un)registration, start/stop */
 	const struct osm_v4l2_backend *be;
 	bool registered;
@@ -470,6 +474,74 @@ static int osm_set_expo(struct osm_dev *d, s32 mode, bool mode_new,
 	return ret;
 }
 
+/*
+ * White balance cluster: auto, red and blue gain (1024 = 1.0x), temperature.
+ * Manual = the gains or the temperature, whichever was written last;
+ * switching to manual without a value freezes what the AWB chose.
+ */
+#define OSM_WB_GAIN_MIN		256
+#define OSM_WB_GAIN_MAX		8191
+#define OSM_WB_GAIN_DEF		1024
+#define OSM_WB_CT_MIN		2000
+#define OSM_WB_CT_MAX		10000
+#define OSM_WB_CT_DEF		5000
+
+static int osm_set_wb(struct osm_dev *d, bool awb, bool awb_new, bool red_new,
+		      bool blue_new, bool temp_new)
+{
+	const struct osm_v4l2_backend *be = d->be;
+	s32 v, red = d->c_red->val, blue = d->c_blue->val;
+	int ret = 0;
+
+	if (awb) {
+		if (!awb_new && d->wb_mode == OSM_WB_AUTO)
+			return 0;
+		d->wb_mode = OSM_WB_AUTO;
+		return be->set_ctrl(be->priv, OSM_CTRL_WB_MODE, OSM_WB_AUTO);
+	}
+	if (red_new || blue_new)
+		d->wb_ct = false;
+	else if (temp_new)
+		d->wb_ct = true;
+	if (d->wb_ct) {
+		if (temp_new || d->wb_mode != OSM_WB_CT)
+			ret = be->set_ctrl(be->priv, OSM_CTRL_WB_CT, d->c_temp->val);
+		if (!ret && d->wb_mode != OSM_WB_CT)
+			ret = be->set_ctrl(be->priv, OSM_CTRL_WB_MODE, OSM_WB_CT);
+		if (!ret)
+			d->wb_mode = OSM_WB_CT;
+		return ret;
+	}
+	if (awb_new && d->wb_mode == OSM_WB_AUTO) {
+		/* freeze the AWB result unless the request carries the gain */
+		if (!red_new && !be->get_ctrl(be->priv, OSM_CTRL_WB_RED, &v))
+			red = clamp(v, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		if (!blue_new && !be->get_ctrl(be->priv, OSM_CTRL_WB_BLUE, &v))
+			blue = clamp(v, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		d->c_red->val = d->red_set = red;
+		d->c_blue->val = d->blue_set = blue;
+		red_new = blue_new = true;
+	} else if (d->wb_mode == OSM_WB_CT) {
+		/* from the temperature to gains: start from what it gave */
+		if (!red_new && !be->get_ctrl(be->priv, OSM_CTRL_WB_RED, &v))
+			red = clamp(v, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		if (!blue_new && !be->get_ctrl(be->priv, OSM_CTRL_WB_BLUE, &v))
+			blue = clamp(v, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		d->c_red->val = d->red_set = red;
+		d->c_blue->val = d->blue_set = blue;
+		red_new = blue_new = true;
+	}
+	if (red_new)
+		ret = be->set_ctrl(be->priv, OSM_CTRL_WB_RED, red);
+	if (!ret && blue_new)
+		ret = be->set_ctrl(be->priv, OSM_CTRL_WB_BLUE, blue);
+	if (!ret && d->wb_mode != OSM_WB_GAINS)
+		ret = be->set_ctrl(be->priv, OSM_CTRL_WB_MODE, OSM_WB_GAINS);
+	if (!ret)
+		d->wb_mode = OSM_WB_GAINS;
+	return ret;
+}
+
 static int osm_s_ctrl(struct v4l2_ctrl *c)
 {
 	struct osm_dev *d = container_of(c->handler, struct osm_dev, hdl);
@@ -478,8 +550,20 @@ static int osm_s_ctrl(struct v4l2_ctrl *c)
 
 	/* the handler has its own lock; be_lock orders this against start/stop */
 	mutex_lock(&d->be_lock);
+	if (c->id == V4L2_CID_AUTO_WHITE_BALANCE) {
+		if (d->c_red->is_new)
+			d->red_set = d->c_red->val;
+		if (d->c_blue->is_new)
+			d->blue_set = d->c_blue->val;
+	}
 	if (!osm_streaming(d)) {
 		/* not streaming: osm_replay_ctrls() applies the values at the start */
+		if (c->id == V4L2_CID_AUTO_WHITE_BALANCE) {
+			if (d->c_red->is_new || d->c_blue->is_new)
+				d->wb_ct = false;
+			else if (d->c_temp->is_new)
+				d->wb_ct = true;
+		}
 		if (c->id == V4L2_CID_EXPOSURE_AUTO) {
 			if (d->c_exp->is_new)
 				d->exp_set = d->c_exp->val;
@@ -490,6 +574,19 @@ static int osm_s_ctrl(struct v4l2_ctrl *c)
 		return 0;
 	}
 	switch (c->id) {
+	case V4L2_CID_AUTO_WHITE_BALANCE:
+		ret = osm_set_wb(d, d->c_awb->val, d->c_awb->is_new, d->c_red->is_new,
+				 d->c_blue->is_new, d->c_temp->is_new);
+		break;
+	case V4L2_CID_BRIGHTNESS:
+		ret = be->set_ctrl(be->priv, OSM_CTRL_BRIGHTNESS, c->val);
+		break;
+	case V4L2_CID_CONTRAST:
+		ret = be->set_ctrl(be->priv, OSM_CTRL_CONTRAST, c->val);
+		break;
+	case V4L2_CID_SATURATION:
+		ret = be->set_ctrl(be->priv, OSM_CTRL_SATURATION, c->val);
+		break;
 	case V4L2_CID_EXPOSURE_AUTO:
 		ret = osm_set_expo(d, d->c_auto->val, d->c_auto->is_new,
 				   d->c_exp->is_new, d->c_gain->is_new);
@@ -517,6 +614,15 @@ static int osm_g_volatile_ctrl(struct v4l2_ctrl *c)
 		mutex_unlock(&d->be_lock);
 		return 0;	/* keep the stored values */
 	}
+	if (c->id == V4L2_CID_AUTO_WHITE_BALANCE) {
+		/* the gains the ISP applies now (the AWB result or the manual ones) */
+		if (!be->get_ctrl(be->priv, OSM_CTRL_WB_RED, &us))
+			d->c_red->val = clamp(us, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		if (!be->get_ctrl(be->priv, OSM_CTRL_WB_BLUE, &gain))
+			d->c_blue->val = clamp(gain, OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX);
+		mutex_unlock(&d->be_lock);
+		return 0;
+	}
 	ret = be->get_ctrl(be->priv, OSM_CTRL_EXPO_US, &us);
 	if (!ret)
 		ret = be->get_ctrl(be->priv, OSM_CTRL_GAIN, &gain);
@@ -539,19 +645,33 @@ static void osm_replay_ctrls(struct osm_dev *d)
 {
 	const struct osm_v4l2_backend *be = d->be;
 
+	d->wb_mode = OSM_WB_AUTO;	/* a start loads the bin: AWB runs */
 	if (d->c_auto->cur.val != V4L2_EXPOSURE_AUTO)
 		osm_set_expo(d, d->c_auto->cur.val, true, false, false);
 	if (d->c_bias->cur.val != OSM_BIAS_DEF)
 		be->set_ctrl(be->priv, OSM_CTRL_BIAS, osm_bias_menu[d->c_bias->cur.val]);
 	if (d->c_plf->cur.val != V4L2_CID_POWER_LINE_FREQUENCY_50HZ)
 		be->set_ctrl(be->priv, OSM_CTRL_FLICKER, plf_to_osm[d->c_plf->cur.val]);
+	if (d->c_bright->cur.val != OSM_IQ_DEFAULT)
+		be->set_ctrl(be->priv, OSM_CTRL_BRIGHTNESS, d->c_bright->cur.val);
+	if (d->c_contrast->cur.val != OSM_IQ_DEFAULT)
+		be->set_ctrl(be->priv, OSM_CTRL_CONTRAST, d->c_contrast->cur.val);
+	if (d->c_sat->cur.val != OSM_IQ_DEFAULT)
+		be->set_ctrl(be->priv, OSM_CTRL_SATURATION, d->c_sat->cur.val);
+	if (!d->c_awb->cur.val) {
+		/* the stored values are used: the AWB result is not there yet */
+		d->c_red->val = d->red_set;
+		d->c_blue->val = d->blue_set;
+		d->c_temp->val = d->c_temp->cur.val;
+		osm_set_wb(d, false, true, false, false, false);
+	}
 }
 
 static int osm_init_ctrls(struct osm_dev *d)
 {
 	struct v4l2_ctrl_handler *h = &d->hdl;
 
-	v4l2_ctrl_handler_init(h, 5);
+	v4l2_ctrl_handler_init(h, 12);
 	d->c_auto = v4l2_ctrl_new_std_menu(h, &osm_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
 					   V4L2_EXPOSURE_APERTURE_PRIORITY, 0,
 					   V4L2_EXPOSURE_AUTO);
@@ -565,6 +685,20 @@ static int osm_init_ctrls(struct osm_dev *d)
 	d->c_plf = v4l2_ctrl_new_std_menu(h, &osm_ctrl_ops, V4L2_CID_POWER_LINE_FREQUENCY,
 					  V4L2_CID_POWER_LINE_FREQUENCY_AUTO, 0,
 					  V4L2_CID_POWER_LINE_FREQUENCY_50HZ);
+	d->c_awb = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_AUTO_WHITE_BALANCE,
+				     0, 1, 1, 1);
+	d->c_red = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_RED_BALANCE,
+				     OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX, 1, OSM_WB_GAIN_DEF);
+	d->c_blue = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_BLUE_BALANCE,
+				      OSM_WB_GAIN_MIN, OSM_WB_GAIN_MAX, 1, OSM_WB_GAIN_DEF);
+	d->c_temp = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+				      OSM_WB_CT_MIN, OSM_WB_CT_MAX, 1, OSM_WB_CT_DEF);
+	d->c_bright = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_BRIGHTNESS,
+					0, OSM_IQ_MAX, 1, OSM_IQ_DEFAULT);
+	d->c_contrast = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_CONTRAST,
+					  0, OSM_IQ_MAX, 1, OSM_IQ_DEFAULT);
+	d->c_sat = v4l2_ctrl_new_std(h, &osm_ctrl_ops, V4L2_CID_SATURATION,
+				     0, OSM_SAT_MAX, 1, OSM_IQ_DEFAULT);
 	if (h->error)
 		return h->error;
 	/* volatile controls only count as changed with execute-on-write */
@@ -575,6 +709,12 @@ static int osm_init_ctrls(struct osm_dev *d)
 	 * values outside manual mode, and the priority modes need them.
 	 */
 	v4l2_ctrl_cluster(3, &d->c_auto);
+	/* the gains read the AWB result (or the manual gains) back */
+	d->c_red->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	d->c_blue->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	v4l2_ctrl_cluster(4, &d->c_awb);
+	d->red_set = d->c_red->default_value;
+	d->blue_set = d->c_blue->default_value;
 	d->exp_set = d->c_exp->default_value;
 	d->gain_set = d->c_gain->default_value;
 	return 0;

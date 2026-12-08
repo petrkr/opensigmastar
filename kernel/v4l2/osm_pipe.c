@@ -152,10 +152,25 @@ struct pipe {
 	bool ctl_ready;		/* the 3A accepts API calls (after the bin) */
 	u32 ctl_mask;		/* values waiting for ctl_ready */
 	s32 ctl_val[OSM_CTRL_NUM];
+	u8 *iq_orig[3];		/* IQ structs as the bin left them (brightness, contrast, saturation) */
+	u8 *awb_attr;		/* AWB_SetAttr struct as last written */
 	int inits;		/* IMPL_Init calls done: 0..4 */
 };
 
 static struct pipe pipe_state;
+
+/* ctl_lock held: forget the cached IQ structs (the next start loads the bin again) */
+static void iq_orig_drop(struct pipe *p)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(p->iq_orig); i++) {
+		kfree(p->iq_orig[i]);
+		p->iq_orig[i] = NULL;
+	}
+	kfree(p->awb_attr);
+	p->awb_attr = NULL;
+}
 
 #define MI(ret_var, call) do {			\
 	struct osm_entry _e;			\
@@ -236,6 +251,7 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 	mutex_lock(&p->ctl_lock);
 	p->ctl_ready = false;
 	p->ctl_mask = 0;
+	iq_orig_drop(p);
 	mutex_unlock(&p->ctl_lock);
 
 	/* what the MI device layer does when a process opens the devices */
@@ -613,6 +629,25 @@ out:
 #define API_EXPO_LIMIT		0x1409
 #define API_FLICKER		0x140e
 #define EXPO_INFO_SIZE		0x23c
+/*
+ * AWB (docs/ISP-CONTROLS.md):
+ *   0x1802 AWB_SetAttr (1464 B): u32 mode (0 auto, 1 manual gains, 2 CT) at 4;
+ *                    manual gains u16 {R, Gr, Gb, B} at 8, 1024 = 1.0x
+ *   0x1806 CTMwb     u32 colour temperature in K of mode 2
+ *   0x2e09 AWB status (read only, 41 B): u32 {?, grid w, grid h, R, G, B, ...}
+ * IQ (u32 enable, u32 op (0 auto, 1 manual), the auto part (16 ISO steps),
+ * then the manual part):
+ *   0x1006 brightness 76 B, 0x1005 contrast 76 B: manual level u32 at 72
+ *   0x100a saturation 416 B: manual level u8 at 392 (first byte of the last
+ *   24 B entry)
+ */
+#define API_AWB_ATTR		0x1802
+#define API_AWB_CT		0x1806
+#define API_AWB_STATUS		0x2e09
+#define AWB_ATTR_SIZE		1464
+#define AWB_STATUS_SIZE		41
+#define AWB_GAIN_OFF		8
+#define AWB_MODE_WORD		1
 #define BIAS_GRID		2
 #define BIAS_MEV_PER_EV		(1000 / BIAS_GRID)
 
@@ -701,12 +736,109 @@ static int manual_field(u32 field, u32 lo_idx, u32 hi_idx, u32 val)
 	return api_set(API_MANUAL_EXPO, sizeof(man), man);
 }
 
+/*
+ * Edit of AWB_SetAttr: mode < 0 keeps the mode, gains <= 0 keep the gains.
+ * The ISP applies a set later (a get right after it still returns the old
+ * struct), so the struct is read once per run and kept; ctl_lock held.
+ */
+static int awb_attr_edit(struct pipe *p, s32 mode, s32 red, s32 blue)
+{
+	__le16 *g;
+	int ret;
+
+	if (!p->awb_attr) {
+		p->awb_attr = kzalloc(AWB_ATTR_SIZE, GFP_KERNEL);
+		if (!p->awb_attr)
+			return -ENOMEM;
+		ret = api_get(API_AWB_ATTR, AWB_ATTR_SIZE, p->awb_attr);
+		if (ret) {
+			kfree(p->awb_attr);
+			p->awb_attr = NULL;
+			return ret;
+		}
+	}
+	g = (__le16 *)(p->awb_attr + AWB_GAIN_OFF);
+	if (red > 0)
+		g[0] = cpu_to_le16(red);
+	if (blue > 0)
+		g[3] = cpu_to_le16(blue);
+	if (mode >= 0)
+		((__le32 *)p->awb_attr)[AWB_MODE_WORD] = cpu_to_le32(mode);
+	return api_set(API_AWB_ATTR, AWB_ATTR_SIZE, p->awb_attr);
+}
+
+static const struct {
+	u32 id, size;
+	u32 off;	/* manual level (the manual part follows the 16 ISO steps of the auto part) */
+	bool wide;	/* the level is a u32, else a u8 */
+	s32 max;
+} iq_api[] = {
+	[0] = { 0x1006, 76, 72, true, OSM_IQ_MAX },	/* brightness */
+	[1] = { 0x1005, 76, 72, true, OSM_IQ_MAX },	/* contrast */
+	[2] = { 0x100a, 416, 392, false, OSM_SAT_MAX },	/* saturation */
+};
+
+/* the default restores the bin's struct, the rest selects manual at that level */
+static int iq_write(struct pipe *p, u32 idx, s32 val)
+{
+	u32 id = iq_api[idx].id, size = iq_api[idx].size;
+	u32 *w;
+	u8 *b;
+	int ret;
+
+	if (val < 0 || val > iq_api[idx].max)
+		return -EINVAL;
+	if (!p->iq_orig[idx]) {
+		if (val == OSM_IQ_DEFAULT)
+			return 0;	/* untouched */
+		p->iq_orig[idx] = kzalloc(size, GFP_KERNEL);
+		if (!p->iq_orig[idx])
+			return -ENOMEM;
+		ret = api_get(id, size, p->iq_orig[idx]);
+		if (ret) {
+			kfree(p->iq_orig[idx]);
+			p->iq_orig[idx] = NULL;
+			return ret;
+		}
+	}
+	if (val == OSM_IQ_DEFAULT)
+		return api_set(id, size, p->iq_orig[idx]);
+	b = kmemdup(p->iq_orig[idx], size, GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	w = (u32 *)b;
+	w[0] = cpu_to_le32(1);
+	w[1] = cpu_to_le32(1);
+	if (iq_api[idx].wide)
+		*(__le32 *)(b + iq_api[idx].off) = cpu_to_le32(val);
+	else
+		b[iq_api[idx].off] = val;
+	ret = api_set(id, size, b);
+	kfree(b);
+	return ret;
+}
+
 /* ctl_lock held, 3A up */
-static int ctl_write(u32 id, s32 val)
+static int ctl_write(struct pipe *p, u32 id, s32 val)
 {
 	u32 w[2];
 
 	switch (id) {
+	case OSM_CTRL_WB_MODE:
+		if (val < 0 || val > OSM_WB_CT)
+			return -EINVAL;
+		return awb_attr_edit(p, val, 0, 0);
+	case OSM_CTRL_WB_RED:
+		return awb_attr_edit(p, -1, clamp(val, 1, 0xffff), 0);
+	case OSM_CTRL_WB_BLUE:
+		return awb_attr_edit(p, -1, 0, clamp(val, 1, 0xffff));
+	case OSM_CTRL_WB_CT:
+		w[0] = max(val, 1);
+		return api_set(API_AWB_CT, 4, w);
+	case OSM_CTRL_BRIGHTNESS:
+	case OSM_CTRL_CONTRAST:
+	case OSM_CTRL_SATURATION:
+		return iq_write(p, id - OSM_CTRL_BRIGHTNESS, val);
 	case OSM_CTRL_EXPO_MODE:
 		if (val < 0 || val >= ARRAY_SIZE(expo_mode_hw))
 			return -EINVAL;
@@ -734,7 +866,9 @@ static void ctl_replay(struct pipe *p)
 {
 	/* values first, the mode last */
 	static const u8 order[] = { OSM_CTRL_EXPO_US, OSM_CTRL_GAIN, OSM_CTRL_BIAS,
-				    OSM_CTRL_FLICKER, OSM_CTRL_EXPO_MODE };
+				    OSM_CTRL_FLICKER, OSM_CTRL_BRIGHTNESS, OSM_CTRL_CONTRAST,
+				    OSM_CTRL_SATURATION, OSM_CTRL_WB_RED, OSM_CTRL_WB_BLUE,
+				    OSM_CTRL_WB_CT, OSM_CTRL_WB_MODE, OSM_CTRL_EXPO_MODE };
 	int i;
 
 	mutex_lock(&p->ctl_lock);
@@ -742,7 +876,7 @@ static void ctl_replay(struct pipe *p)
 	for (i = 0; i < ARRAY_SIZE(order); i++) {
 		if (!(p->ctl_mask & BIT(order[i])))
 			continue;
-		if (ctl_write(order[i], p->ctl_val[order[i]]))
+		if (ctl_write(p, order[i], p->ctl_val[order[i]]))
 			pr_warn("osm_pipe: control %u not applied\n", order[i]);
 	}
 	p->ctl_mask = 0;
@@ -758,7 +892,7 @@ static int pipe_set_ctrl(void *priv, enum osm_ctrl id, s32 val)
 		return -EINVAL;
 	mutex_lock(&p->ctl_lock);
 	if (p->ctl_ready) {
-		ret = ctl_write(id, val);
+		ret = ctl_write(p, id, val);
 	} else {
 		p->ctl_val[id] = val;
 		p->ctl_mask |= BIT(id);
@@ -800,6 +934,12 @@ static int pipe_get_ctrl(void *priv, enum osm_ctrl id, s32 *val)
 		ret = api_get(API_EV_COMP, 8, w);
 		if (!ret)
 			*val = (s32)w[0] * 1000 / (w[1] ? (s32)w[1] : 1);
+		break;
+	case OSM_CTRL_WB_RED:
+	case OSM_CTRL_WB_BLUE:
+		ret = api_get(API_AWB_STATUS, AWB_STATUS_SIZE, w);
+		if (!ret)
+			*val = w[id == OSM_CTRL_WB_RED ? 3 : 5];
 		break;
 	case OSM_CTRL_FLICKER:
 		ret = api_get(API_FLICKER, 4, w);

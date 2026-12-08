@@ -16,8 +16,29 @@ enum osm_ctrl {
 	OSM_CTRL_GAIN,		/* sensor gain used by the fixed-gain modes */
 	OSM_CTRL_BIAS,		/* auto exposure bias, milli-EV */
 	OSM_CTRL_FLICKER,	/* enum osm_flicker */
+	OSM_CTRL_WB_MODE,	/* enum osm_wb_mode */
+	OSM_CTRL_WB_RED,	/* red gain of the manual gain mode, 1024 = 1.0x (get: AWB result) */
+	OSM_CTRL_WB_BLUE,	/* blue gain, same unit */
+	OSM_CTRL_WB_CT,		/* colour temperature of the CT mode, Kelvin */
+	OSM_CTRL_BRIGHTNESS,	/* IQ level, the vendor "manual" scale (OSM_IQ_*) */
+	OSM_CTRL_CONTRAST,
+	OSM_CTRL_SATURATION,
 	OSM_CTRL_NUM
 };
+
+enum osm_wb_mode {
+	OSM_WB_AUTO,		/* AWB runs */
+	OSM_WB_GAINS,		/* fixed red/blue gains */
+	OSM_WB_CT,		/* fixed colour temperature */
+};
+
+/*
+ * IQ levels: the default value restores what the tuning bin has set (its
+ * ISO dependent "auto" curves), any other value selects the manual level.
+ */
+#define OSM_IQ_DEFAULT		50
+#define OSM_IQ_MAX		100
+#define OSM_SAT_MAX		127
 
 enum osm_expo_mode {
 	OSM_EXPO_AUTO,		/* shutter and gain automatic */

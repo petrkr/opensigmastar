@@ -2,14 +2,18 @@
 /*
  * V4L2 capture device for the SSC338Q camera pipeline.
  *
- * This module is only the V4L2/videobuf2 front: one video node,
- * NV12 1920x1080, vb2 dma-contig buffers filled by a kernel thread from the
- * backend (osm_pipe: sensor -> VIF -> VPE ISP + SCL over the vendor MI
- * modules). The front uses GPL-only symbols and therefore must not link to
+ * This module is only the V4L2/videobuf2 front: one NV12/NV12M video node per
+ * VPE output port ("osm_v4l2 port0".."port2"; each with its own size,
+ * default 1920x1080, 640x360 and 640x360; port 2 scales the output of
+ * port 1 while that runs), vb2 dma-contig buffers filled by a kernel
+ * thread per node from the backend (osm_pipe: sensor -> VIF -> VPE ISP + SCL
+ * over the vendor MI modules). The ports stream independently.
+ * The front uses GPL-only symbols and therefore must not link to
  * any module that uses the proprietary vendor modules; the backend
  * registers itself through osm_v4l2_register() (see osm_v4l2.h).
  */
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/kthread.h>
 #include <linux/list.h>
@@ -27,18 +31,39 @@
 #include <media/videobuf2-v4l2.h>
 #include "osm_v4l2.h"
 
+/* max buffers on the NV12 node (CMA is shared with wave5) */
+#define OSM_NV12_MAX_BUFS	8
+
 #define OSM_WIDTH	1920
 #define OSM_HEIGHT	1080
 #define OSM_FPS		20
-#define OSM_SIZE	(OSM_WIDTH * OSM_HEIGHT * 3 / 2)
+#define OSM_PORT1_W	640
+#define OSM_PORT1_H	360
 /*
- * Buffer length of the NV12 node: the payload is OSM_SIZE, but the mainline
- * wave5 encoder wants 16 aligned rows (1088) and vb2 rejects a DMABUF
- * smaller than that plane length on import.
+ * Node slots: one capture node per VPE port (OSM_NPORTS). Only the first
+ * OSM_PORTS_REG ports are registered.
  */
-#define OSM_NV12_BUFSIZE	(OSM_WIDTH * ALIGN(OSM_HEIGHT, 16) * 3 / 2)
-/* Node slots: one capture node per VPE output port. */
-#define OSM_NPORTS	1
+#define OSM_NPORTS	3
+#define OSM_PORTS_REG	3
+/*
+ * NV12 layout: Y plane of height rows, then the UV plane (V4L2: chroma at
+ * bytesperline * height). The mainline encoders (wave5, sstar-jpe) take the
+ * chroma at the 16 row aligned coded height, so zero copy into them needs a
+ * height that is a multiple of 16 (1920x1088; 1920x1080 would be read with
+ * the chroma 8 rows too low, last 12 chroma rows zero = green bottom stripe).
+ * Payload = w * h * 3 / 2; the buffer length is padded to 16 rows, vb2
+ * rejects a DMABUF smaller than the plane length of the importer.
+ * NV12M: plane 0 = Y (w * h), plane 1 = UV (w * h / 2), each padded likewise.
+ */
+#define OSM_Y_PAYLOAD(w, h)	((w) * (h))
+#define OSM_UV_PAYLOAD(w, h)	((w) * (h) / 2)
+#define OSM_Y_BUFSIZE(w, h)	((w) * ALIGN((h), 16))
+#define OSM_UV_BUFSIZE(w, h)	((w) * ALIGN((h), 16) / 2)
+/* port size limits (scaler input is 3840x2160, at most 6:1 down-scale) */
+#define OSM_MINW	640
+#define OSM_MINH	360
+#define OSM_MAXW	3840
+#define OSM_MAXH	2160
 
 static int video_nr = -1;
 module_param(video_nr, int, 0444);
@@ -54,6 +79,9 @@ struct osm_dev;
 /* one video node: NV12 of a VPE output port */
 struct osm_node {
 	struct osm_dev *d;
+	u32 port;			/* VPE output port */
+	u32 w, h;			/* frame size */
+	u32 fmt;			/* V4L2_PIX_FMT_NV12 or _NV12M */
 	struct video_device vdev;
 	struct vb2_queue q;
 	struct mutex lock;		/* ioctls, queue */
@@ -68,7 +96,7 @@ struct osm_dev {
 	struct platform_device *pdev;
 	struct v4l2_device v4l2;
 	struct osm_node node[OSM_NPORTS];	/* NV12 per port */
-	struct v4l2_ctrl_handler hdl;	/* image controls */
+	struct v4l2_ctrl_handler hdl;	/* image controls (all NV12 nodes) */
 	struct v4l2_ctrl *c_auto, *c_exp, *c_gain, *c_bias, *c_plf;
 	s32 exp_set, gain_set;	/* values for the fixed modes, 100 us / 1024 = 1x */
 	struct mutex be_lock;		/* backend (un)registration, start/stop */
@@ -116,6 +144,45 @@ static void osm_put_back(struct osm_node *n, struct osm_buf *b, int ret)
 	}
 }
 
+static bool osm_is_nv12m(struct osm_node *n)
+{
+	return n->fmt == V4L2_PIX_FMT_NV12M;
+}
+
+/* NV12 node: payload of the frame just copied */
+static void osm_set_payload(struct osm_node *n, struct vb2_buffer *vb)
+{
+	u32 w = n->w, h = n->h;
+
+	if (osm_is_nv12m(n)) {
+		vb2_set_plane_payload(vb, 0, OSM_Y_PAYLOAD(w, h));
+		vb2_set_plane_payload(vb, 1, OSM_UV_PAYLOAD(w, h));
+	} else {
+		vb2_set_plane_payload(vb, 0, OSM_Y_PAYLOAD(w, h) + OSM_UV_PAYLOAD(w, h));
+	}
+}
+
+/*
+ * Imported dma-bufs are cached mappings and vb2 does no CPU sync for them:
+ * bracket the CPU fill so the device sees the data. MMAP buffers have no
+ * planes[].dbuf (coherent memory), nothing to do there.
+ */
+static void osm_cpu_access(struct vb2_buffer *vb, bool begin)
+{
+	unsigned int i;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		struct dma_buf *db = vb->planes[i].dbuf;
+
+		if (!db)
+			continue;
+		if (begin)
+			dma_buf_begin_cpu_access(db, DMA_BIDIRECTIONAL);
+		else
+			dma_buf_end_cpu_access(db, DMA_BIDIRECTIONAL);
+	}
+}
+
 static int osm_thread(void *data)
 {
 	struct osm_node *n = data;
@@ -124,18 +191,27 @@ static int osm_thread(void *data)
 
 	while (!kthread_should_stop()) {
 		struct osm_buf *b = osm_take_buf(n);
+		u32 ysize = OSM_Y_PAYLOAD(n->w, n->h);
+		u32 uvsize = OSM_UV_PAYLOAD(n->w, n->h);
 		u64 ts = 0;
+		void *uv;
 		int ret;
 
 		if (!b)
 			continue;
-		ret = be->read_frame(be->priv, vb2_plane_vaddr(&b->vb.vb2_buf, 0),
-				     OSM_SIZE, &ts);
+		/* NV12: the chroma follows the luma in plane 0 */
+		uv = n->fmt == V4L2_PIX_FMT_NV12M ?
+		     vb2_plane_vaddr(&b->vb.vb2_buf, 1) :
+		     vb2_plane_vaddr(&b->vb.vb2_buf, 0) + ysize;
+		osm_cpu_access(&b->vb.vb2_buf, true);
+		ret = be->read_frame(be->priv, n->port, vb2_plane_vaddr(&b->vb.vb2_buf, 0),
+				     ysize, uv, uvsize, &ts);
+		osm_cpu_access(&b->vb.vb2_buf, false);
 		if (ret) {
 			osm_put_back(n, b, ret);
 			continue;
 		}
-		vb2_set_plane_payload(&b->vb.vb2_buf, 0, OSM_SIZE);
+		osm_set_payload(n, &b->vb.vb2_buf);
 		b->vb.vb2_buf.timestamp = ts ? ts : ktime_get_ns();
 		b->vb.sequence = n->sequence++;
 		b->vb.field = V4L2_FIELD_NONE;
@@ -144,22 +220,83 @@ static int osm_thread(void *data)
 	return 0;
 }
 
+/* clamp and align a requested port size to the scaler limits */
+static void osm_clamp_size(u32 *w, u32 *h)
+{
+	*w = clamp_t(u32, *w, OSM_MINW, OSM_MAXW) & ~7U;
+	*w = max(*w, (u32)OSM_MINW);
+	*h = clamp_t(u32, *h, OSM_MINH, OSM_MAXH) & ~1U;
+	/* 1:1 scaling only in both axes or in none */
+	if (*w == OSM_MAXW && *h != OSM_MAXH)
+		*w -= 8;
+	else if (*h == OSM_MAXH && *w != OSM_MAXW)
+		*h -= 2;
+}
+
+static unsigned int osm_nplanes(struct osm_node *n)
+{
+	return osm_is_nv12m(n) ? 2 : 1;
+}
+
+static u32 osm_size(struct osm_node *n, unsigned int plane)
+{
+	u32 w = n->w, h = n->h;
+
+	if (osm_is_nv12m(n))
+		return plane ? OSM_UV_BUFSIZE(w, h) : OSM_Y_BUFSIZE(w, h);
+	return OSM_Y_BUFSIZE(w, h) + OSM_UV_BUFSIZE(w, h);
+}
+
 static int osm_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
 			   unsigned int *nplanes, unsigned int sizes[],
 			   struct device *alloc_devs[])
 {
-	if (*nplanes)
-		return sizes[0] < OSM_NV12_BUFSIZE ? -EINVAL : 0;
-	*nplanes = 1;
-	sizes[0] = OSM_NV12_BUFSIZE;
+	struct osm_node *n = vb2_get_drv_priv(q);
+
+	unsigned int i, have;
+
+	/*
+	 * The NV12 buffers (3 MB each) come from the CMA pool shared with the
+	 * wave5 VPU: clients like ffmpeg ask for ~256 buffers and would exhaust
+	 * it (vb2 needs max_num_buffers >= VB2_MAX_FRAME, so cap here).
+	 */
+	have = vb2_get_num_buffers(q);
+	if (have >= OSM_NV12_MAX_BUFS)
+		return -ENOBUFS;
+	*nbufs = min(*nbufs, OSM_NV12_MAX_BUFS - have);
+	if (*nplanes) {
+		if (*nplanes != osm_nplanes(n))
+			return -EINVAL;
+		for (i = 0; i < *nplanes; i++)
+			if (sizes[i] < osm_size(n, i))
+				return -EINVAL;
+		return 0;
+	}
+	*nplanes = osm_nplanes(n);
+	for (i = 0; i < *nplanes; i++)
+		sizes[i] = osm_size(n, i);
 	return 0;
 }
 
 static int osm_buf_prepare(struct vb2_buffer *vb)
 {
-	if (vb2_plane_size(vb, 0) < OSM_NV12_BUFSIZE)
-		return -EINVAL;
-	vb2_set_plane_payload(vb, 0, OSM_SIZE);
+	struct osm_node *n = vb2_get_drv_priv(vb->vb2_queue);
+	unsigned int i;
+
+	for (i = 0; i < osm_nplanes(n); i++) {
+		if (vb2_plane_size(vb, i) < osm_size(n, i))
+			return -EINVAL;
+		/*
+		 * The threads write the planes through the kernel mapping. MMAP
+		 * always has one; an imported dma-buf is vmapped here on demand
+		 * (this may fail). Refuse the buffer now instead of oopsing later.
+		 */
+		if (!vb2_plane_vaddr(vb, i)) {
+			pr_warn_ratelimited("osm_v4l2: plane %u has no kernel mapping\n", i);
+			return -EINVAL;
+		}
+	}
+	osm_set_payload(n, vb);
 	return 0;
 }
 
@@ -371,6 +508,7 @@ static int osm_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct osm_node *n = vb2_get_drv_priv(q);
 	struct osm_dev *d = n->d;
+	bool first;
 	int ret;
 
 	mutex_lock(&d->be_lock);
@@ -378,16 +516,19 @@ static int osm_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = -ENODEV;
 		goto err;
 	}
-	ret = d->be->start(d->be->priv, OSM_WIDTH, OSM_HEIGHT, OSM_FPS);
+	/* only the first user brings the pipeline up (and loads the ISP bin) */
+	first = !osm_streaming(d);
+	ret = d->be->start(d->be->priv, n->port, n->w, n->h, OSM_FPS);
 	if (ret)
 		goto put;
-	osm_replay_ctrls(d);
+	if (first)
+		osm_replay_ctrls(d);
 	n->sequence = 0;
-	n->thread = kthread_run(osm_thread, n, "osm_v4l2");
+	n->thread = kthread_run(osm_thread, n, "osm_v4l2_p%u", n->port);
 	if (IS_ERR(n->thread)) {
 		ret = PTR_ERR(n->thread);
 		n->thread = NULL;
-		d->be->stop(d->be->priv);
+		d->be->stop(d->be->priv, n->port);
 		goto put;
 	}
 	mutex_unlock(&d->be_lock);
@@ -409,7 +550,7 @@ static void osm_stop_streaming(struct vb2_queue *q)
 	if (n->thread) {
 		kthread_stop(n->thread);
 		n->thread = NULL;
-		d->be->stop(d->be->priv);
+		d->be->stop(d->be->priv, n->port);
 		module_put(d->be->owner);
 	}
 	mutex_unlock(&d->be_lock);
@@ -424,15 +565,29 @@ static const struct vb2_ops osm_vb2_ops = {
 	.stop_streaming = osm_stop_streaming,
 };
 
-static void osm_fill_fmt(struct v4l2_pix_format *p)
+static bool osm_nv12_fmt_ok(u32 fmt)
 {
-	p->width = OSM_WIDTH;
-	p->height = OSM_HEIGHT;
-	p->pixelformat = V4L2_PIX_FMT_NV12;
+	return fmt == V4L2_PIX_FMT_NV12 || fmt == V4L2_PIX_FMT_NV12M;
+}
+
+static void osm_fill_fmt(struct v4l2_pix_format_mplane *p, u32 fmt, u32 w, u32 h)
+{
+	memset(p, 0, sizeof(*p));
+	p->width = w;
+	p->height = h;
+	p->pixelformat = fmt;
 	p->field = V4L2_FIELD_NONE;
-	p->bytesperline = OSM_WIDTH;
-	p->sizeimage = OSM_NV12_BUFSIZE;
 	p->colorspace = V4L2_COLORSPACE_REC709;
+	p->plane_fmt[0].bytesperline = w;
+	if (fmt == V4L2_PIX_FMT_NV12M) {
+		p->num_planes = 2;
+		p->plane_fmt[0].sizeimage = OSM_Y_BUFSIZE(w, h);
+		p->plane_fmt[1].bytesperline = w;
+		p->plane_fmt[1].sizeimage = OSM_UV_BUFSIZE(w, h);
+	} else {
+		p->num_planes = 1;
+		p->plane_fmt[0].sizeimage = OSM_Y_BUFSIZE(w, h) + OSM_UV_BUFSIZE(w, h);
+	}
 }
 
 static int osm_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
@@ -445,15 +600,45 @@ static int osm_querycap(struct file *file, void *priv, struct v4l2_capability *c
 
 static int osm_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	static const u32 fmts[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_NV12M };
+
+	if (f->index >= ARRAY_SIZE(fmts))
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_NV12;
+	f->pixelformat = fmts[f->index];
 	return 0;
 }
 
 static int osm_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
-	osm_fill_fmt(&f->fmt.pix);
+	struct osm_node *n = video_drvdata(file);
+
+	osm_fill_fmt(&f->fmt.pix_mp, n->fmt, n->w, n->h);
+	return 0;
+}
+
+static int osm_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
+	u32 w = p->width, h = p->height;
+	u32 fmt = osm_nv12_fmt_ok(p->pixelformat) ? p->pixelformat : V4L2_PIX_FMT_NV12;
+
+	osm_clamp_size(&w, &h);
+	osm_fill_fmt(p, fmt, w, h);
+	return 0;
+}
+
+static int osm_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct osm_node *n = video_drvdata(file);
+	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
+
+	osm_try_fmt(file, priv, f);
+	if ((p->pixelformat != n->fmt || p->width != n->w ||
+	     p->height != n->h) && vb2_is_busy(&n->q))
+		return -EBUSY;
+	n->fmt = p->pixelformat;
+	n->w = p->width;
+	n->h = p->height;
 	return 0;
 }
 
@@ -480,19 +665,27 @@ static int osm_s_input(struct file *file, void *priv, unsigned int i)
 static int osm_enum_framesizes(struct file *file, void *priv,
 			       struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index || fs->pixel_format != V4L2_PIX_FMT_NV12)
+	if (fs->index || !osm_nv12_fmt_ok(fs->pixel_format))
 		return -EINVAL;
-	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	fs->discrete.width = OSM_WIDTH;
-	fs->discrete.height = OSM_HEIGHT;
+	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	fs->stepwise.min_width = OSM_MINW;
+	fs->stepwise.max_width = OSM_MAXW;
+	fs->stepwise.step_width = 8;
+	fs->stepwise.min_height = OSM_MINH;
+	fs->stepwise.max_height = OSM_MAXH;
+	fs->stepwise.step_height = 2;
 	return 0;
 }
 
 static int osm_enum_frameintervals(struct file *file, void *priv,
 				   struct v4l2_frmivalenum *fi)
 {
-	if (fi->index || fi->pixel_format != V4L2_PIX_FMT_NV12 ||
-	    fi->width != OSM_WIDTH || fi->height != OSM_HEIGHT)
+	u32 w = fi->width, h = fi->height;
+
+	if (fi->index || !osm_nv12_fmt_ok(fi->pixel_format))
+		return -EINVAL;
+	osm_clamp_size(&w, &h);
+	if (w != fi->width || h != fi->height)
 		return -EINVAL;
 	fi->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	fi->discrete.numerator = 1;
@@ -502,7 +695,9 @@ static int osm_enum_frameintervals(struct file *file, void *priv,
 
 static int osm_g_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 {
-	if (p->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+	struct osm_node *n = video_drvdata(file);
+
+	if (p->type != n->q.type)
 		return -EINVAL;
 	p->parm.capture.capability = 0;
 	p->parm.capture.timeperframe.numerator = 1;
@@ -533,9 +728,9 @@ static int osm_g_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 static const struct v4l2_ioctl_ops osm_ioctl_ops = {
 	OSM_COMMON_IOCTLS,
 	.vidioc_enum_fmt_vid_cap = osm_enum_fmt,
-	.vidioc_g_fmt_vid_cap = osm_g_fmt,
-	.vidioc_s_fmt_vid_cap = osm_g_fmt,
-	.vidioc_try_fmt_vid_cap = osm_g_fmt,
+	.vidioc_g_fmt_vid_cap_mplane = osm_g_fmt,
+	.vidioc_s_fmt_vid_cap_mplane = osm_s_fmt,
+	.vidioc_try_fmt_vid_cap_mplane = osm_try_fmt,
 };
 
 static const struct v4l2_file_operations osm_fops = {
@@ -561,9 +756,10 @@ int osm_v4l2_register(const struct osm_v4l2_backend *be)
 	else
 		d->be = be;
 	mutex_unlock(&d->be_lock);
-	if (!ret)
-		pr_info("osm_v4l2: backend %s\n", be->name);
-	return ret;
+	if (ret)
+		return ret;
+	pr_info("osm_v4l2: backend %s\n", be->name);
+	return 0;
 }
 EXPORT_SYMBOL(osm_v4l2_register);
 
@@ -588,13 +784,22 @@ static int osm_init_node(struct osm_dev *d, int idx, int nr)
 	int ret;
 
 	n->d = d;
+	n->port = idx;
+	n->fmt = V4L2_PIX_FMT_NV12;
+	n->w = idx ? OSM_PORT1_W : OSM_WIDTH;
+	n->h = idx ? OSM_PORT1_H : OSM_HEIGHT;
 	mutex_init(&n->lock);
 	spin_lock_init(&n->qlock);
 	INIT_LIST_HEAD(&n->bufs);
 	init_waitqueue_head(&n->wq);
 
-	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	q->io_modes = VB2_MMAP | VB2_READ | VB2_USERPTR | VB2_DMABUF;
+	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	/*
+	 * No USERPTR on the dma-contig NV12 node: vb2_dc_vaddr() maps it via
+	 * page_address() of the first page (only valid for contiguous lowmem)
+	 * and the CPU writes would not be cache-synced for the device.
+	 */
+	q->io_modes = VB2_MMAP | VB2_READ | VB2_DMABUF;
 	q->drv_priv = n;
 	q->buf_struct_size = sizeof(struct osm_buf);
 	q->ops = &osm_vb2_ops;
@@ -613,28 +818,30 @@ static int osm_init_node(struct osm_dev *d, int idx, int nr)
 	if (ret)
 		return ret;
 
-	strscpy(n->vdev.name, "osm_v4l2", sizeof(n->vdev.name));
+	snprintf(n->vdev.name, sizeof(n->vdev.name), "osm_v4l2 port%u", n->port);
 	n->vdev.fops = &osm_fops;
 	n->vdev.ioctl_ops = &osm_ioctl_ops;
 	n->vdev.release = video_device_release_empty;
 	n->vdev.v4l2_dev = &d->v4l2;
+	/* image controls are pipeline-wide: every node shares the handler */
 	n->vdev.ctrl_handler = &d->hdl;
 	n->vdev.queue = q;
 	n->vdev.lock = &n->lock;
 	n->vdev.vfl_dir = VFL_DIR_RX;
-	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_READWRITE;
+	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING |
+			      V4L2_CAP_READWRITE;
 	video_set_drvdata(&n->vdev, n);
 	ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, nr);
 	if (ret)
 		return ret;
-	pr_info("osm_v4l2: /dev/video%d\n", n->vdev.num);
+	pr_info("osm_v4l2: /dev/video%d (%s)\n", n->vdev.num, n->vdev.name);
 	return 0;
 }
 
 static int __init osm_v4l2_init(void)
 {
 	struct osm_dev *d;
-	int ret;
+	int ret, i;
 
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
@@ -659,12 +866,17 @@ static int __init osm_v4l2_init(void)
 	if (ret)
 		goto err_ctrls;
 
-	ret = osm_init_node(d, 0, video_nr);
-	if (ret)
-		goto err_ctrls;
+	for (i = 0; i < OSM_PORTS_REG; i++) {
+		ret = osm_init_node(d, i, video_nr < 0 ? -1 : video_nr + i);
+		if (ret)
+			goto err_nodes;
+	}
 	d->registered = true;
 	odev = d;
 	return 0;
+err_nodes:
+	while (i--)
+		video_unregister_device(&d->node[i].vdev);
 err_ctrls:
 	v4l2_ctrl_handler_free(&d->hdl);
 	v4l2_device_unregister(&d->v4l2);
@@ -678,9 +890,11 @@ err_free:
 static void __exit osm_v4l2_exit(void)
 {
 	struct osm_dev *d = odev;
+	int i;
 
 	odev = NULL;
-	video_unregister_device(&d->node[0].vdev);
+	for (i = OSM_PORTS_REG; i--;)
+		video_unregister_device(&d->node[i].vdev);
 	v4l2_ctrl_handler_free(&d->hdl);
 	v4l2_device_unregister(&d->v4l2);
 	platform_device_unregister(d->pdev);
@@ -691,3 +905,4 @@ module_init(osm_v4l2_init);
 module_exit(osm_v4l2_exit);
 MODULE_DESCRIPTION("V4L2 capture device front for the SSC338Q camera pipeline");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");

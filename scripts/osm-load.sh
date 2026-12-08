@@ -16,7 +16,8 @@
 #             proxy plug-in, needs the in-tree media modules and imx415 in
 #             the module dir) or vendor (sensor_imx415_mipi.ko)
 #        V4L2 = 1: also load the V4L2 capture device (osm_v4l2 + osm_pipe,
-#             /dev/video0, NV12 1920x1080, the pipeline starts on STREAMON;
+#             three NV12 nodes (port0 1920x1080, port1 640x360, port2 640x360 behind port1) and the ISP
+#             stats node, the pipeline starts on STREAMON;
 #             needs the in-tree media modules in the module dir and
 #             $FW/imx415.bin, default 0). Do not run a userspace MI
 #             application at the same time.
@@ -61,11 +62,11 @@ load mi_common
 load mi_sys cmdQBufSize=768 logBufSize=256 bEnableMmu=0
 # no mi_ai/mi_ao: replaced by ALSA, see README
 # no mi_mipitx, mi_shadow, mi_divp: not used by the stream (tested); mi_rgn
-# and mi_ldc are load dependencies of mi_vpe
+# and mi_ldc are load dependencies of mi_vpe; no mi_venc: H.264 comes from
+# the mainline wave5 encoder, JPEG from sstar-jpe
 for n in mi_rgn mi_ldc mi_sensor mi_vif mi_vpe; do
 	load $n
 done
-load mi_venc
 
 if [ ! -e /dev/mi_poll ]; then
 	major=$(awk '$2 == "mi_poll" { print $1 }' /proc/devices)
@@ -95,5 +96,5 @@ if [ "${V4L2:-0}" = 1 ]; then
 	done
 	load osm_isp
 	load osm_v4l2
-	load osm_pipe isp_bin="${ISPBIN-sstar/imx415.bin}"
+	load osm_pipe isp_bin="${ISPBIN-sstar/imx415.bin}" $PIPE_ARGS
 fi

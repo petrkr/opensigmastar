@@ -132,13 +132,17 @@ struct vpe_port_mode {
 	u32 pixfmt, compress;
 };
 
-#define VPE_PORT_NV12		0
+#define VPE_NPORTS		3
+/* own SCL limits: at most 6:1 down-scale per axis, 1:1 only in both axes */
+#define VPE_MAX_DOWN		6
 
 struct pipe {
 	struct mutex lock;
 	bool up;		/* sensor, VIF and the VPE channel run */
 	bool bound;		/* VIF -> VPE bound */
 	u32 ports;		/* VPE ports in use (bit per port) */
+	u32 size_w[VPE_NPORTS], size_h[VPE_NPORTS];	/* size of the running ports */
+	u32 base_w, base_h;	/* VPE input size (sensor mode), set by the first user */
 	u32 snr;
 	struct chn_port vif, vpe;
 	struct mutex first_lock;
@@ -283,6 +287,8 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 		port->dest_h = capt[3];
 		chn->w = capt[2];
 		chn->h = capt[3];
+		p->base_w = capt[2];
+		p->base_h = capt[3];
 		pr_info("osm_pipe: sensor %.32s %ux%u bayer %u prec %u\n", plane + 4,
 			capt[2], capt[3], bayer, prec);
 	}
@@ -368,14 +374,56 @@ fail:
 	return ret;
 }
 
-static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
+/* is w x h a size the own SCL makes from a sw x sh source */
+static bool size_ok(u32 w, u32 h, u32 sw, u32 sh)
+{
+	return w && h && !(w & 1) && !(h & 1) && w <= sw && h <= sh &&
+	       sw <= w * VPE_MAX_DOWN && sh <= h * VPE_MAX_DOWN &&
+	       (w == sw) == (h == sh);
+}
+
+/*
+ * SCL cascade: scaler 2 is hard-wired behind scaler 1. With port 1 on, port 2 scales the OUTPUT
+ * of port 1 (size2 <= size1, same down-scale rules against the port 1 size); with port 1 off it
+ * scales the sensor output (base). The own SCL composes the per-frame program from the enabled
+ * ports of every frame (mhal_scl_own.c fix_sizes: HVSP 2 / crop 3 input = port 1 output size when
+ * ports 1 and 2 are on, else the full input), so the source of port 2 follows port 1 starting or
+ * stopping without any reprogramming here; it only rejects (returns 0 every frame) a port 2 that
+ * is not a down-scale of port 1. Therefore:
+ *  - port 2 start: validated against port 1's size when port 1 runs, else against base.
+ *  - port 1 start while port 2 runs: allowed if the running port 2 size is valid behind the new
+ *    port 1 size (else -EINVAL, port 2 would get no frames).
+ *  - port 1 stop while port 2 runs: always fine, port 2 size <= port 1 size <= base and the
+ *    minimum node size (640x360, 6:1 limit of 3840x2160) keeps the 6:1 limit against base.
+ */
+/* p->lock held, base up: is w x h valid for port */
+static bool port_size_ok(struct pipe *p, u32 port, u32 w, u32 h)
+{
+	u32 sw = p->base_w, sh = p->base_h;
+
+	if (port == 2 && (p->ports & BIT(1))) {
+		sw = p->size_w[1];
+		sh = p->size_h[1];
+	}
+	if (!size_ok(w, h, sw, sh))
+		return false;
+	/* a running port 2 must stay a valid down-scale of the new port 1 */
+	if (port == 1 && (p->ports & BIT(2)) && !size_ok(p->size_w[2], p->size_h[2], w, h))
+		return false;
+	return true;
+}
+
+static int pipe_start(void *priv, u32 port, u32 width, u32 height, u32 fps)
 {
 	struct pipe *p = priv;
+	struct chn_port vpe_port;
 	bool was_up;
 	int ret;
 
+	if (port >= VPE_NPORTS)
+		return -EINVAL;
 	mutex_lock(&p->lock);
-	if (p->ports & BIT(VPE_PORT_NV12)) {
+	if (p->ports & BIT(port)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -385,17 +433,27 @@ static int pipe_start(void *priv, u32 width, u32 height, u32 fps)
 		if (ret)
 			goto unlock;
 	}
-	ret = vpe_port_on(p, VPE_PORT_NV12, width, height, PIXFMT_YUV420SP, fps);
+	if (!port_size_ok(p, port, width, height)) {
+		pr_warn_ratelimited("osm_pipe: port %u %ux%u is not a valid down-scale of its source (%ux%u sensor output, port 2: port 1 when running; even, at most %u:1, 1:1 in both axes only; a running port 2 must stay a down-scale of port 1)\n",
+				    port, width, height, p->base_w, p->base_h, VPE_MAX_DOWN);
+		ret = -EINVAL;
+		goto fail;
+	}
+	ret = vpe_port_on(p, port, width, height, PIXFMT_YUV420SP, fps);
 	if (ret)
 		goto fail;
-	STEP(ret, "SYS SetOutputDepth", MI_SYS_IMPL_SetChnOutputPortDepth(&p->vpe, 2, 4));
+	p->size_w[port] = width;
+	p->size_h[port] = height;
+	vpe_port = p->vpe;
+	vpe_port.port = port;
+	STEP(ret, "SYS SetOutputDepth", MI_SYS_IMPL_SetChnOutputPortDepth(&vpe_port, 2, 4));
 	ret = vif_bind(p, fps);
 	if (ret)
 		goto fail;
 	goto unlock;
 fail:
-	if (p->ports & BIT(VPE_PORT_NV12))
-		vpe_port_off(p, VPE_PORT_NV12);
+	if (p->ports & BIT(port))
+		vpe_port_off(p, port);
 	if (!was_up && !p->ports)
 		base_down(p);
 unlock:
@@ -403,13 +461,13 @@ unlock:
 	return ret;
 }
 
-static void pipe_stop(void *priv)
+static void pipe_stop(void *priv, u32 port)
 {
 	struct pipe *p = priv;
 
 	mutex_lock(&p->lock);
-	if (p->ports & BIT(VPE_PORT_NV12)) {
-		vpe_port_off(p, VPE_PORT_NV12);
+	if (port < VPE_NPORTS && p->ports & BIT(port)) {
+		vpe_port_off(p, port);
 		if (!p->ports)
 			base_down(p);
 	}
@@ -474,9 +532,11 @@ static void pipe_first_frame(struct pipe *p)
 	mutex_unlock(&p->first_lock);
 }
 
-static int pipe_read_frame(void *priv, void *dst, u32 size, u64 *ts_ns)
+static int pipe_read_frame(void *priv, u32 port, void *y, u32 ysize, void *uv,
+			   u32 uvsize, u64 *ts_ns)
 {
 	struct pipe *p = priv;
+	struct chn_port vpe_port = p->vpe;
 	u8 *info;
 	int handle = -1, ret, tries;
 	u32 w, h;
@@ -484,8 +544,9 @@ static int pipe_read_frame(void *priv, void *dst, u32 size, u64 *ts_ns)
 	info = kzalloc(272, GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
+	vpe_port.port = port;
 	for (tries = 0; tries < 50; tries++) {
-		MI(ret, mi_sys_ChnOutputPortGetBufPa(&p->vpe, info, &handle));
+		MI(ret, mi_sys_ChnOutputPortGetBufPa(&vpe_port, info, &handle));
 		if (!ret)
 			break;
 		if (ret != MI_ERR_NOBUF) {
@@ -504,14 +565,14 @@ static int pipe_read_frame(void *priv, void *dst, u32 size, u64 *ts_ns)
 			       info, 272, false);
 	w = *(u16 *)(info + BI_W);
 	h = *(u16 *)(info + BI_H);
-	if (bi32(info, BI_TYPE) != BI_TYPE_FRAME || w * h * 3 / 2 > size) {
+	if (bi32(info, BI_TYPE) != BI_TYPE_FRAME || w * h > ysize || w * h / 2 > uvsize) {
 		pr_warn_ratelimited("osm_pipe: unexpected buffer type %u %ux%u\n",
 				    bi32(info, BI_TYPE), w, h);
 		ret = -EIO;
 	} else {
-		ret = copy_plane(info, 0, dst, w, h);
+		ret = copy_plane(info, 0, y, w, h);
 		if (!ret)
-			ret = copy_plane(info, 1, dst + w * h, w, h / 2);
+			ret = copy_plane(info, 1, uv, w, h / 2);
 	}
 	{
 		int r;

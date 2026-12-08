@@ -45,19 +45,27 @@ struct osm_v4l2_backend {
 	struct module *owner;
 	const char *name;
 	void *priv;
-	/* bring up the pipeline for an NV12 frame width x height at fps */
-	int (*start)(void *priv, u32 width, u32 height, u32 fps);
-	void (*stop)(void *priv);
 	/*
-	 * Copy one NV12 frame (Y plane, then interleaved UV, stride = width)
-	 * into dst (size bytes). -EAGAIN when no frame arrived within about
+	 * Start VPE output port `port` with NV12 frames of width x height at
+	 * fps. The ports run independently; the backend brings the shared
+	 * pipeline up for the first user (which picks the sensor mode) and
+	 * down with the last one. -EBUSY when the port is in use (by another
+	 * start()), -EINVAL when the size is not a valid
+	 * down-scale of the running pipeline's output.
+	 */
+	int (*start)(void *priv, u32 port, u32 width, u32 height, u32 fps);
+	void (*stop)(void *priv, u32 port);
+	/*
+	 * Copy one NV12 frame (stride = width) of port into y (ysize bytes: luma) and
+	 * uv (uvsize bytes: interleaved chroma, half the rows). -EAGAIN when no frame arrived within about
 	 * 200 ms, other errors are fatal for that buffer. *ts_ns is the
 	 * capture time (ktime_get_ns() timebase) or 0 for "now" (the front stamps it;
 	 * a backend using vendor symbols cannot call ktime_get()).
 	 */
-	int (*read_frame)(void *priv, void *dst, u32 size, u64 *ts_ns);
+	int (*read_frame)(void *priv, u32 port, void *y, u32 ysize, void *uv,
+			  u32 uvsize, u64 *ts_ns);
 	/*
-	 * Image controls. set_ctrl may be called right after start(): the
+	 * Image controls (pipeline-wide). set_ctrl may be called right after start(): the
 	 * backend keeps the value until the 3A accepts it. get_ctrl returns
 	 * the value in effect (EXPO_US/GAIN: the current exposure) or
 	 * -EAGAIN while the 3A is not up yet.

@@ -72,6 +72,13 @@ struct osm_v4l2_backend {
 	 */
 	int (*set_ctrl)(void *priv, enum osm_ctrl id, s32 val);
 	int (*get_ctrl)(void *priv, enum osm_ctrl id, s32 *val);
+	/*
+	 * Optional: fill dst (size bytes, a struct osm_isp_stats of
+	 * osm_v4l2_meta.h) with the ISP 3A statistics of the latest frame.
+	 * Called from the capture thread of one streaming NV12 port after each
+	 * of its frames, only while the stats node streams.
+	 */
+	int (*read_stats)(void *priv, void *dst, u32 size);
 };
 
 int osm_v4l2_register(const struct osm_v4l2_backend *be);

@@ -22,6 +22,7 @@
 #include "osm_isp.h"
 #include "osm_sstar.h"
 #include "osm_v4l2.h"
+#include "osm_v4l2_meta.h"
 
 static uint sensor;
 module_param(sensor, uint, 0444);
@@ -638,6 +639,55 @@ static int api_set(u32 id, u32 size, void *buf)
 	return r ? -EIO : 0;
 }
 
+/* 3A hardware statistics (docs/ISP-STATS.md): API ids and exact sizes */
+#define API_AE_HW_AVG		0x2e01
+#define API_AWB_HW_AVG		0x2e07
+#define API_HISTO0		0x2e02
+#define API_HISTO1		0x2e03
+#define AE_HW_SIZE		(8 + OSM_STATS_AE_MAX_W * OSM_STATS_AE_MAX_H * 4)
+#define AWB_HW_SIZE		(8 + OSM_STATS_AWB_MAX_W * OSM_STATS_AWB_MAX_H * 3)
+
+/* preallocated bounce buffers (the API wants the exact container size) */
+static u8 *stat_ae, *stat_awb;
+
+static int pipe_read_stats(void *priv, void *dst, u32 size)
+{
+	struct osm_isp_stats *s = dst;
+	u32 w, h;
+	int ret;
+
+	if (size < sizeof(*s) || !stat_ae || !stat_awb)
+		return -EINVAL;
+	ret = api_get(API_AE_HW_AVG, AE_HW_SIZE, stat_ae);
+	if (!ret)
+		ret = api_get(API_AWB_HW_AVG, AWB_HW_SIZE, stat_awb);
+	if (!ret)
+		ret = api_get(API_HISTO0, sizeof(s->hist[0]), s->hist[0]);
+	if (!ret)
+		ret = api_get(API_HISTO1, sizeof(s->hist[1]), s->hist[1]);
+	if (ret)
+		return ret;
+	s->version = OSM_STATS_VERSION;
+	s->flags = 0;
+	w = le32_to_cpup((__le32 *)stat_ae);
+	h = le32_to_cpup((__le32 *)(stat_ae + 4));
+	if (!w || !h || w > OSM_STATS_AE_MAX_W || h > OSM_STATS_AE_MAX_H)
+		return -EIO;
+	s->ae_w = w;
+	s->ae_h = h;
+	memset(s->ae, 0, sizeof(s->ae));
+	memcpy(s->ae, stat_ae + 8, w * h * 4);
+	w = le32_to_cpup((__le32 *)stat_awb);
+	h = le32_to_cpup((__le32 *)(stat_awb + 4));
+	if (!w || !h || w > OSM_STATS_AWB_MAX_W || h > OSM_STATS_AWB_MAX_H)
+		return -EIO;
+	s->awb_w = w;
+	s->awb_h = h;
+	memset(s->awb, 0, sizeof(s->awb));
+	memcpy(s->awb, stat_awb + 8, w * h * 3);
+	return 0;
+}
+
 static int manual_field(u32 field, u32 lo_idx, u32 hi_idx, u32 val)
 {
 	u32 lim[8], man[4];
@@ -776,24 +826,38 @@ static const struct osm_v4l2_backend pipe_be = {
 	.read_frame = pipe_read_frame,
 	.set_ctrl = pipe_set_ctrl,
 	.get_ctrl = pipe_get_ctrl,
+	.read_stats = pipe_read_stats,
 };
 
 static struct osm_v4l2_backend be;
 
 static int __init osm_pipe_init(void)
 {
+	int ret;
+
 	mutex_init(&pipe_state.lock);
 	mutex_init(&pipe_state.ctl_lock);
 	mutex_init(&pipe_state.first_lock);
 	be = pipe_be;
 	be.owner = THIS_MODULE;
-	return osm_v4l2_register(&be);
+	stat_ae = kmalloc(AE_HW_SIZE, GFP_KERNEL);
+	stat_awb = kmalloc(AWB_HW_SIZE, GFP_KERNEL);
+	if (!stat_ae || !stat_awb)
+		be.read_stats = NULL;
+	ret = osm_v4l2_register(&be);
+	if (ret) {
+		kfree(stat_ae);
+		kfree(stat_awb);
+	}
+	return ret;
 }
 
 static void __exit osm_pipe_exit(void)
 {
 	osm_v4l2_unregister(&be);
 	pipe_deinit(&pipe_state);
+	kfree(stat_ae);
+	kfree(stat_awb);
 }
 
 module_init(osm_pipe_init);

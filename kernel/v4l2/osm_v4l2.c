@@ -7,7 +7,9 @@
  * default 1920x1080, 640x360 and 640x360; port 2 scales the output of
  * port 1 while that runs), vb2 dma-contig buffers filled by a kernel
  * thread per node from the backend (osm_pipe: sensor -> VIF -> VPE ISP + SCL
- * over the vendor MI modules). The ports stream independently.
+ * over the vendor MI modules). The ports stream independently. A last node
+ * (V4L2 metadata capture, format SSIS, osm_v4l2_meta.h) delivers the ISP 3A
+ * statistics, one buffer per NV12 frame with its sequence and timestamp.
  * The front uses GPL-only symbols and therefore must not link to
  * any module that uses the proprietary vendor modules; the backend
  * registers itself through osm_v4l2_register() (see osm_v4l2.h).
@@ -29,7 +31,9 @@
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
+#include <media/videobuf2-vmalloc.h>
 #include "osm_v4l2.h"
+#include "osm_v4l2_meta.h"
 
 /* max buffers on the NV12 node (CMA is shared with wave5) */
 #define OSM_NV12_MAX_BUFS	8
@@ -40,11 +44,12 @@
 #define OSM_PORT1_W	640
 #define OSM_PORT1_H	360
 /*
- * Node slots: one capture node per VPE port (OSM_NPORTS). Only the first
- * OSM_PORTS_REG ports are registered.
+ * Node slots: one capture node per VPE port (OSM_NPORTS), then the stats
+ * node. Only the first OSM_PORTS_REG ports are registered.
  */
 #define OSM_NPORTS	3
 #define OSM_PORTS_REG	3
+#define OSM_N_META	OSM_NPORTS
 /*
  * NV12 layout: Y plane of height rows, then the UV plane (V4L2: chroma at
  * bytesperline * height). The mainline encoders (wave5, sstar-jpe) take the
@@ -76,12 +81,15 @@ struct osm_buf {
 
 struct osm_dev;
 
-/* one video node: NV12 of a VPE output port */
+/* one video node: NV12 of a VPE port (meta false) or ISP stats (meta) */
 struct osm_node {
 	struct osm_dev *d;
-	u32 port;			/* VPE output port */
-	u32 w, h;			/* frame size */
-	u32 fmt;			/* V4L2_PIX_FMT_NV12 or _NV12M */
+	u32 port;			/* NV12: VPE output port */
+	u32 w, h;			/* NV12: frame size */
+	u32 fmt;			/* NV12: V4L2_PIX_FMT_NV12 or _NV12M */
+	bool meta;
+	bool meta_on;			/* meta: streaming, under fill */
+	struct mutex fill;		/* meta: buffer being filled */
 	struct video_device vdev;
 	struct vb2_queue q;
 	struct mutex lock;		/* ioctls, queue */
@@ -95,13 +103,15 @@ struct osm_node {
 struct osm_dev {
 	struct platform_device *pdev;
 	struct v4l2_device v4l2;
-	struct osm_node node[OSM_NPORTS];	/* NV12 per port */
+	struct osm_node node[OSM_NPORTS + 1];	/* NV12 per port, ISP stats */
+	struct osm_node *filler;	/* streaming NV12 node that fills the stats (be_lock) */
 	struct v4l2_ctrl_handler hdl;	/* image controls (all NV12 nodes) */
 	struct v4l2_ctrl *c_auto, *c_exp, *c_gain, *c_bias, *c_plf;
 	s32 exp_set, gain_set;	/* values for the fixed modes, 100 us / 1024 = 1x */
 	struct mutex be_lock;		/* backend (un)registration, start/stop */
 	const struct osm_v4l2_backend *be;
 	bool registered;
+	bool meta_registered;		/* stats node exists (backend has stats) */
 };
 
 static struct osm_dev *odev;
@@ -115,6 +125,21 @@ static bool osm_streaming(struct osm_dev *d)
 		if (d->node[i].thread)
 			return true;
 	return false;
+}
+
+/* be_lock held: the lowest streaming NV12 node fills the stats */
+static void osm_pick_filler(struct osm_dev *d)
+{
+	struct osm_node *f = NULL;
+	int i;
+
+	for (i = 0; i < OSM_NPORTS; i++) {
+		if (d->node[i].thread) {
+			f = &d->node[i];
+			break;
+		}
+	}
+	WRITE_ONCE(d->filler, f);
 }
 
 static struct osm_buf *osm_take_buf(struct osm_node *n)
@@ -144,9 +169,47 @@ static void osm_put_back(struct osm_node *n, struct osm_buf *b, int ret)
 	}
 }
 
+/*
+ * ISP statistics for the NV12 frame just completed (capture thread, process
+ * context: the vendor API takes a mutex). Never blocks the video: without
+ * a queued buffer the statistics of this frame are dropped.
+ */
+static void osm_meta_fill(struct osm_dev *d, u64 ts, u32 seq)
+{
+	struct osm_node *m = &d->node[OSM_N_META];
+	struct osm_buf *b;
+
+	if (!d->meta_registered)
+		return;
+	mutex_lock(&m->fill);
+	if (!m->meta_on)
+		goto out;
+	spin_lock_irq(&m->qlock);
+	b = list_first_entry_or_null(&m->bufs, struct osm_buf, list);
+	if (b)
+		list_del(&b->list);
+	spin_unlock_irq(&m->qlock);
+	if (!b)
+		goto out;
+	if (d->be->read_stats(d->be->priv, vb2_plane_vaddr(&b->vb.vb2_buf, 0),
+			      sizeof(struct osm_isp_stats))) {
+		spin_lock_irq(&m->qlock);
+		list_add(&b->list, &m->bufs);
+		spin_unlock_irq(&m->qlock);
+		goto out;
+	}
+	vb2_set_plane_payload(&b->vb.vb2_buf, 0, sizeof(struct osm_isp_stats));
+	b->vb.vb2_buf.timestamp = ts;
+	b->vb.sequence = seq;
+	b->vb.field = V4L2_FIELD_NONE;
+	vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
+out:
+	mutex_unlock(&m->fill);
+}
+
 static bool osm_is_nv12m(struct osm_node *n)
 {
-	return n->fmt == V4L2_PIX_FMT_NV12M;
+	return !n->meta && n->fmt == V4L2_PIX_FMT_NV12M;
 }
 
 /* NV12 node: payload of the frame just copied */
@@ -195,6 +258,7 @@ static int osm_thread(void *data)
 		u32 uvsize = OSM_UV_PAYLOAD(n->w, n->h);
 		u64 ts = 0;
 		void *uv;
+		u32 seq;
 		int ret;
 
 		if (!b)
@@ -215,7 +279,11 @@ static int osm_thread(void *data)
 		b->vb.vb2_buf.timestamp = ts ? ts : ktime_get_ns();
 		b->vb.sequence = n->sequence++;
 		b->vb.field = V4L2_FIELD_NONE;
+		ts = b->vb.vb2_buf.timestamp;
+		seq = b->vb.sequence;
 		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
+		if (READ_ONCE(d->filler) == n)
+			osm_meta_fill(d, ts, seq);
 	}
 	return 0;
 }
@@ -242,6 +310,8 @@ static u32 osm_size(struct osm_node *n, unsigned int plane)
 {
 	u32 w = n->w, h = n->h;
 
+	if (n->meta)
+		return sizeof(struct osm_isp_stats);
 	if (osm_is_nv12m(n))
 		return plane ? OSM_UV_BUFSIZE(w, h) : OSM_Y_BUFSIZE(w, h);
 	return OSM_Y_BUFSIZE(w, h) + OSM_UV_BUFSIZE(w, h);
@@ -253,17 +323,20 @@ static int osm_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
 {
 	struct osm_node *n = vb2_get_drv_priv(q);
 
-	unsigned int i, have;
+	unsigned int i;
 
 	/*
 	 * The NV12 buffers (3 MB each) come from the CMA pool shared with the
 	 * wave5 VPU: clients like ffmpeg ask for ~256 buffers and would exhaust
 	 * it (vb2 needs max_num_buffers >= VB2_MAX_FRAME, so cap here).
 	 */
-	have = vb2_get_num_buffers(q);
-	if (have >= OSM_NV12_MAX_BUFS)
-		return -ENOBUFS;
-	*nbufs = min(*nbufs, OSM_NV12_MAX_BUFS - have);
+	if (!n->meta) {
+		unsigned int have = vb2_get_num_buffers(q);
+
+		if (have >= OSM_NV12_MAX_BUFS)
+			return -ENOBUFS;
+		*nbufs = min(*nbufs, OSM_NV12_MAX_BUFS - have);
+	}
 	if (*nplanes) {
 		if (*nplanes != osm_nplanes(n))
 			return -EINVAL;
@@ -296,7 +369,10 @@ static int osm_buf_prepare(struct vb2_buffer *vb)
 			return -EINVAL;
 		}
 	}
-	osm_set_payload(n, vb);
+	if (n->meta)
+		vb2_set_plane_payload(vb, 0, sizeof(struct osm_isp_stats));
+	else
+		osm_set_payload(n, vb);
 	return 0;
 }
 
@@ -531,6 +607,7 @@ static int osm_start_streaming(struct vb2_queue *q, unsigned int count)
 		d->be->stop(d->be->priv, n->port);
 		goto put;
 	}
+	osm_pick_filler(d);
 	mutex_unlock(&d->be_lock);
 	return 0;
 put:
@@ -552,6 +629,7 @@ static void osm_stop_streaming(struct vb2_queue *q)
 		n->thread = NULL;
 		d->be->stop(d->be->priv, n->port);
 		module_put(d->be->owner);
+		osm_pick_filler(d);
 	}
 	mutex_unlock(&d->be_lock);
 	osm_return_bufs(n, VB2_BUF_STATE_ERROR);
@@ -563,6 +641,54 @@ static const struct vb2_ops osm_vb2_ops = {
 	.buf_queue = osm_buf_queue,
 	.start_streaming = osm_start_streaming,
 	.stop_streaming = osm_stop_streaming,
+};
+
+/*
+ * The stats node has no pipeline of its own: it is filled by the thread of
+ * the lowest streaming NV12 node while both stream (buffers just wait
+ * otherwise).
+ */
+static int osm_meta_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct osm_node *n = vb2_get_drv_priv(q);
+	struct osm_dev *d = n->d;
+	int ret = 0;
+
+	mutex_lock(&d->be_lock);
+	if (!d->be || !d->be->read_stats || !try_module_get(d->be->owner))
+		ret = -ENODEV;
+	mutex_unlock(&d->be_lock);
+	if (ret) {
+		osm_return_bufs(n, VB2_BUF_STATE_QUEUED);
+		return ret;
+	}
+	mutex_lock(&n->fill);
+	n->meta_on = true;
+	mutex_unlock(&n->fill);
+	return 0;
+}
+
+static void osm_meta_stop_streaming(struct vb2_queue *q)
+{
+	struct osm_node *n = vb2_get_drv_priv(q);
+	struct osm_dev *d = n->d;
+	bool was;
+
+	mutex_lock(&n->fill);	/* waits for a fill in progress */
+	was = n->meta_on;
+	n->meta_on = false;
+	mutex_unlock(&n->fill);
+	osm_return_bufs(n, VB2_BUF_STATE_ERROR);
+	if (was)
+		module_put(d->be->owner);
+}
+
+static const struct vb2_ops osm_meta_vb2_ops = {
+	.queue_setup = osm_queue_setup,
+	.buf_prepare = osm_buf_prepare,
+	.buf_queue = osm_buf_queue,
+	.start_streaming = osm_meta_start_streaming,
+	.stop_streaming = osm_meta_stop_streaming,
 };
 
 static bool osm_nv12_fmt_ok(u32 fmt)
@@ -639,6 +765,22 @@ static int osm_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	n->fmt = p->pixelformat;
 	n->w = p->width;
 	n->h = p->height;
+	return 0;
+}
+
+/* stats node: one fixed format */
+static int osm_meta_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_META_FMT_SSIS;
+	return 0;
+}
+
+static int osm_meta_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	f->fmt.meta.dataformat = V4L2_META_FMT_SSIS;
+	f->fmt.meta.buffersize = sizeof(struct osm_isp_stats);
 	return 0;
 }
 
@@ -733,6 +875,23 @@ static const struct v4l2_ioctl_ops osm_ioctl_ops = {
 	.vidioc_try_fmt_vid_cap_mplane = osm_try_fmt,
 };
 
+static const struct v4l2_ioctl_ops osm_meta_ioctl_ops = {
+	.vidioc_querycap = osm_querycap,
+	.vidioc_enum_fmt_meta_cap = osm_meta_enum_fmt,
+	.vidioc_g_fmt_meta_cap = osm_meta_g_fmt,
+	.vidioc_s_fmt_meta_cap = osm_meta_g_fmt,
+	.vidioc_try_fmt_meta_cap = osm_meta_g_fmt,
+	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+};
+
 static const struct v4l2_file_operations osm_fops = {
 	.owner = THIS_MODULE,
 	.open = v4l2_fh_open,
@@ -742,6 +901,8 @@ static const struct v4l2_file_operations osm_fops = {
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
 };
+
+static int osm_init_node(struct osm_dev *d, int idx, int nr);
 
 int osm_v4l2_register(const struct osm_v4l2_backend *be)
 {
@@ -759,6 +920,11 @@ int osm_v4l2_register(const struct osm_v4l2_backend *be)
 	if (ret)
 		return ret;
 	pr_info("osm_v4l2: backend %s\n", be->name);
+	if (be->read_stats && osm_init_node(d, OSM_N_META, video_nr < 0 ? -1 :
+					    video_nr + OSM_PORTS_REG))
+		pr_warn("osm_v4l2: no stats node\n");
+	else if (be->read_stats)
+		d->meta_registered = true;
 	return 0;
 }
 EXPORT_SYMBOL(osm_v4l2_register);
@@ -769,6 +935,10 @@ void osm_v4l2_unregister(const struct osm_v4l2_backend *be)
 
 	if (!d)
 		return;
+	if (d->meta_registered && d->be == be) {
+		video_unregister_device(&d->node[OSM_N_META].vdev);
+		d->meta_registered = false;
+	}
 	/* streaming holds a module reference on the backend: not running here */
 	mutex_lock(&d->be_lock);
 	if (d->be == be)
@@ -783,33 +953,40 @@ static int osm_init_node(struct osm_dev *d, int idx, int nr)
 	struct vb2_queue *q = &n->q;
 	int ret;
 
+	memset(n, 0, sizeof(*n));	/* the node can be registered again */
 	n->d = d;
-	n->port = idx;
-	n->fmt = V4L2_PIX_FMT_NV12;
-	n->w = idx ? OSM_PORT1_W : OSM_WIDTH;
-	n->h = idx ? OSM_PORT1_H : OSM_HEIGHT;
+	n->meta = idx == OSM_N_META;
+	if (!n->meta) {
+		n->port = idx;
+		n->fmt = V4L2_PIX_FMT_NV12;
+		n->w = idx ? OSM_PORT1_W : OSM_WIDTH;
+		n->h = idx ? OSM_PORT1_H : OSM_HEIGHT;
+	}
 	mutex_init(&n->lock);
+	mutex_init(&n->fill);
 	spin_lock_init(&n->qlock);
 	INIT_LIST_HEAD(&n->bufs);
 	init_waitqueue_head(&n->wq);
 
-	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	q->type = n->meta ? V4L2_BUF_TYPE_META_CAPTURE : V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	/*
 	 * No USERPTR on the dma-contig NV12 node: vb2_dc_vaddr() maps it via
 	 * page_address() of the first page (only valid for contiguous lowmem)
 	 * and the CPU writes would not be cache-synced for the device.
 	 */
 	q->io_modes = VB2_MMAP | VB2_READ | VB2_DMABUF;
+	if (n->meta)
+		q->io_modes |= VB2_USERPTR;
 	q->drv_priv = n;
 	q->buf_struct_size = sizeof(struct osm_buf);
-	q->ops = &osm_vb2_ops;
+	q->ops = n->meta ? &osm_meta_vb2_ops : &osm_vb2_ops;
 	/*
 	 * The NV12 node is physically contiguous so that the frames can be
 	 * exported and imported by the wave5 encoder (no IOMMU). The buffers are
 	 * coherent (uncached) mappings, so the CPU copy done by the thread is in
 	 * RAM when userspace or the VPU reads it, no explicit cache sync needed.
 	 */
-	q->mem_ops = &vb2_dma_contig_memops;
+	q->mem_ops = n->meta ? &vb2_vmalloc_memops : &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 	q->min_queued_buffers = 1;
 	q->lock = &n->lock;
@@ -818,18 +995,22 @@ static int osm_init_node(struct osm_dev *d, int idx, int nr)
 	if (ret)
 		return ret;
 
-	snprintf(n->vdev.name, sizeof(n->vdev.name), "osm_v4l2 port%u", n->port);
+	if (n->meta)
+		strscpy(n->vdev.name, "osm_v4l2 stats", sizeof(n->vdev.name));
+	else
+		snprintf(n->vdev.name, sizeof(n->vdev.name), "osm_v4l2 port%u", n->port);
 	n->vdev.fops = &osm_fops;
-	n->vdev.ioctl_ops = &osm_ioctl_ops;
+	n->vdev.ioctl_ops = n->meta ? &osm_meta_ioctl_ops : &osm_ioctl_ops;
 	n->vdev.release = video_device_release_empty;
 	n->vdev.v4l2_dev = &d->v4l2;
-	/* image controls are pipeline-wide: every node shares the handler */
-	n->vdev.ctrl_handler = &d->hdl;
+	/* image controls are pipeline-wide: every NV12 node shares the handler */
+	if (!n->meta)
+		n->vdev.ctrl_handler = &d->hdl;
 	n->vdev.queue = q;
 	n->vdev.lock = &n->lock;
 	n->vdev.vfl_dir = VFL_DIR_RX;
-	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING |
-			      V4L2_CAP_READWRITE;
+	n->vdev.device_caps = (n->meta ? V4L2_CAP_META_CAPTURE : V4L2_CAP_VIDEO_CAPTURE_MPLANE) |
+			      V4L2_CAP_STREAMING | V4L2_CAP_READWRITE;
 	video_set_drvdata(&n->vdev, n);
 	ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, nr);
 	if (ret)
@@ -893,6 +1074,8 @@ static void __exit osm_v4l2_exit(void)
 	int i;
 
 	odev = NULL;
+	if (d->meta_registered)
+		video_unregister_device(&d->node[OSM_N_META].vdev);
 	for (i = OSM_PORTS_REG; i--;)
 		video_unregister_device(&d->node[i].vdev);
 	v4l2_ctrl_handler_free(&d->hdl);

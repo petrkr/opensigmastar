@@ -1,0 +1,65 @@
+From: Petr Kracík <petrkr@petrkr.net>
+Subject: [PATCH] media: chips-media: wave5: Increase the default encoder capture buffer size
+
+The minimum size of an encoder capture buffer is DEFAULT_BS_SIZE(), which
+is 0.375 byte per pixel, 777600 bytes at 1080p. Real 1080p keyframes at the
+default minimum QP of 8 reach 1.04 MB, so the picture does not fit into the
+buffer and is truncated.
+
+Use half the size of an NV12 frame (3/4 byte per pixel) as the minimum
+capture buffer size of the encoder. Userspace can still request larger
+buffers with S_FMT.
+
+DEFAULT_BS_SIZE() is also used for the decoder bitstream queue through
+wave5_update_pix_fmt(), so leave it alone and apply the new minimum from
+the encoder only.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Petr Kracík <petrkr@petrkr.net>
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -392,6 +392,19 @@
+ 	return 0;
+ }
+ 
++/*
++ * The firmware writes a whole picture into one capture buffer, so it has to be
++ * able to hold the largest picture. Half of an NV12 frame covers keyframes at
++ * the default minimum QP; userspace can still ask for more with S_FMT.
++ */
++#define DEFAULT_ENC_BS_SIZE(width, height) ((width) * (height) * 3 / 4)
++
++static void wave5_enc_update_bs_size(struct v4l2_pix_format_mplane *pix_mp)
++{
++	pix_mp->plane_fmt[0].sizeimage = max(DEFAULT_ENC_BS_SIZE(pix_mp->width, pix_mp->height),
++					     pix_mp->plane_fmt[0].sizeimage);
++}
++
+ static int wave5_vpu_enc_enum_framesizes(struct file *f, void *fh, struct v4l2_frmsizeenum *fsize)
+ {
+ 	const struct vpu_format *vpu_fmt;
+@@ -455,6 +468,7 @@
+ 
+ 	wave5_update_pix_fmt(&f->fmt.pix_mp, VPU_FMT_TYPE_CODEC,
+ 			     width, height, frmsize);
++	wave5_enc_update_bs_size(&f->fmt.pix_mp);
+ 	f->fmt.pix_mp.colorspace = inst->colorspace;
+ 	f->fmt.pix_mp.ycbcr_enc = inst->ycbcr_enc;
+ 	f->fmt.pix_mp.quantization = inst->quantization;
+@@ -622,6 +636,7 @@
+ 	wave5_update_pix_fmt(&inst->dst_fmt, VPU_FMT_TYPE_CODEC,
+ 			     f->fmt.pix_mp.width, f->fmt.pix_mp.height,
+ 			     vpu_fmt->v4l2_frmsize);
++	wave5_enc_update_bs_size(&inst->dst_fmt);
+ 	inst->conf_win.width = inst->dst_fmt.width;
+ 	inst->conf_win.height = inst->dst_fmt.height;
+ 
+@@ -1571,6 +1586,7 @@
+ 	wave5_update_pix_fmt(dst_fmt, VPU_FMT_TYPE_CODEC,
+ 			     W5_DEF_ENC_PIC_WIDTH, W5_DEF_ENC_PIC_HEIGHT,
+ 			     &enc_frmsize[VPU_FMT_TYPE_CODEC]);
++	wave5_enc_update_bs_size(dst_fmt);
+ 	inst->std = wave5_to_vpu_std(dst_fmt->pixelformat, inst->type);
+ }
+ 

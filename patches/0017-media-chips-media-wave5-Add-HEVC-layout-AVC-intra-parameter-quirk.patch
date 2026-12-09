@@ -1,0 +1,77 @@
+From: Petr Kracík <petrkr@petrkr.net>
+Subject: [PATCH] media: chips-media: wave5: Add HEVC-layout AVC intra parameter quirk
+
+SoC and firmware specific, not for mainline.
+
+On the SigmaStar SSC338Q (WAVE521C firmware revision 175586) the H.264
+encoder does not follow the AVC layout of W5_CMD_ENC_SEQ_INTRA_PARAM.
+Measured with that layout:
+
+ - an IDR frame is produced exactly every 2 * GOP_SIZE frames (GOP 1 ->
+   every 2nd frame, 10 -> 20, 20 -> 40, 30 -> 60);
+ - H264_I_PERIOD (intra_period) has no effect;
+ - H264_I_FRAME_QP has no effect (30 and 35 give the same result) and
+   the I frames are about 1 MB, i.e. encoded at the minimum QP clamp.
+
+This is consistent with the firmware reading the register in the HEVC
+layout: the IDR period written at bit 17 is seen as intra_period (2 * N)
+and intra_qp is seen shifted down by 3 bits (30 >> 3 = 3, then clamped).
+The layout is inferred from these tests only, it is not documented.
+
+Add the avc_hevc_intra_param quirk, set it for the SSC338Q, and write the
+register for AVC instances in the HEVC layout: refresh type IDR, intra_qp,
+forced IDR header and the intra period, taken from intra_period when set
+and from the IDR period otherwise.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Petr Kracík <petrkr@petrkr.net>
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -1846,7 +1846,16 @@
+ 
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_GOP_PARAM, p_param->gop_preset_idx);
+ 
+-	if (inst->std == W_AVC_ENC)
++	if (inst->std == W_AVC_ENC && inst->dev->quirks &&
++	    inst->dev->quirks->avc_hevc_intra_param)
++		vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_INTRA_PARAM,
++			      DEC_REFRESH_TYPE_IDR |
++			      (p_param->intra_qp << ENC_HEVC_INTRA_QP_SHIFT) |
++			      (p_param->forced_idr_header_enable
++			       << ENC_HEVC_FORCED_IDR_HEADER_SHIFT) |
++			      ((p_param->intra_period ? p_param->intra_period :
++				p_param->avc_idr_period) << ENC_HEVC_INTRA_PERIOD_SHIFT));
++	else if (inst->std == W_AVC_ENC)
+ 		vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_INTRA_PARAM, p_param->intra_qp |
+ 			      ((p_param->intra_period & ENC_AVC_INTRA_IDR_PARAM_MASK)
+ 				<< ENC_AVC_INTRA_PERIOD_SHIFT) |
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -755,6 +755,8 @@
+  * @seq_done_in_cmd_done: SET_PARAM/INIT_SEQ completion is reported in
+  *	RET_QUEUE_CMD_DONE_INST instead of RET_SEQ_DONE_INSTANCE_INFO
+  * @no_sleep: do not put the VPU to sleep nor gate its clocks at runtime suspend
++ * @avc_hevc_intra_param: the firmware parses ENC_SEQ_INTRA_PARAM of an AVC
++ *	instance in the HEVC layout
+  */
+ struct wave5_vpu_quirks {
+ 	u32 product_code;
+@@ -767,6 +769,7 @@
+ 	bool has_bridge;
+ 	bool seq_done_in_cmd_done;
+ 	bool no_sleep;
++	bool avc_hevc_intra_param;
+ };
+ 
+ struct vpu_device {
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -551,6 +551,7 @@
+ 	.no_sleep = true,
+ 	.has_bridge = true,
+ 	.seq_done_in_cmd_done = true,
++	.avc_hevc_intra_param = true,
+ };
+ 
+ static const struct wave5_match_data sstar_ssc338q_wave521_data = {

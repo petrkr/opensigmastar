@@ -1,0 +1,126 @@
+From: Petr Kracík <petrkr@petrkr.net>
+Subject: [PATCH] media: chips-media: wave5: Add SSC338Q rate control quirk
+
+SoC and firmware specific, not for mainline.
+
+On the SigmaStar SSC338Q (WAVE521C firmware revision 175586, H.264, 1080p)
+the rate control does not behave the way the mainline driver programs it.
+Three observations:
+
+ 1. with MB-level rate control disabled (the V4L2 default) the I frames
+    are about 1 MB regardless of the VBV size (10..3000);
+ 2. with MB-level rate control enabled the I frame size scales with the raw
+    value of the VBV field of ENC_SEQ_RC_PARAM: 100 -> 148 KB, 200 -> 226 KB,
+    300 -> 289 KB, 1000 -> 648 KB;
+ 3. the vendor driver always sets bit 14 in ENC_SEQ_INTRA_PARAM (runtime
+    value 0x00284102). With rate control disabled and the bit clear the
+    P frames ignore the fixed QP (about 1.1 MB per 1080p frame at QP 25),
+    with the bit set they are bounded (about 12.6 KB at both QP 25 and
+    QP 40, so they still do not follow the fixed QP). The meaning of the
+    bit is unknown.
+
+The vendor driver (mhal Wave5VpuEncInitSeq) writes the VBV field divided by
+10 and enables MB-level rate control (runtime RC_PARAM 0x0c8fe027).
+
+Add the rc_vbv_div10, rc_mb_level_default and avc_intra_param_bit14
+quirks and set them for the SSC338Q. With them write the VBV size divided
+by 10 (minimum 1) into ENC_SEQ_RC_PARAM, default
+V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE to 1 and set bit 14 of the AVC
+ENC_SEQ_INTRA_PARAM. The control range and semantics are unchanged,
+MB_RC_ENABLE can still be changed by the user.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Petr Kracík <petrkr@petrkr.net>
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -1764,6 +1764,7 @@
+ int wave5_vpu_enc_init_seq(struct vpu_instance *inst)
+ {
+ 	u32 reg_val = 0, rot_mir_mode, fixed_cu_size_mode = 0x7;
++	u32 vbv_size;
+ 	struct enc_info *p_enc_info = &inst->codec_info->enc_info;
+ 	struct enc_open_param *p_open_param = &p_enc_info->open_param;
+ 	struct enc_wave_param *p_param = &p_open_param->wave_param;
+@@ -1850,6 +1851,7 @@
+ 	    inst->dev->quirks->avc_hevc_intra_param)
+ 		vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_INTRA_PARAM,
+ 			      DEC_REFRESH_TYPE_IDR |
++			      (inst->dev->quirks->avc_intra_param_bit14 ? BIT(14) : 0) |
+ 			      (p_param->intra_qp << ENC_HEVC_INTRA_QP_SHIFT) |
+ 			      (p_param->forced_idr_header_enable
+ 			       << ENC_HEVC_FORCED_IDR_HEADER_SHIFT) |
+@@ -1889,11 +1891,15 @@
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_RC_FRAME_RATE, p_open_param->frame_rate_info);
+ 	vpu_write_reg(inst->dev, W5_CMD_ENC_SEQ_RC_TARGET_RATE, p_open_param->bit_rate);
+ 
++	vbv_size = p_open_param->vbv_buffer_size;
++	if (inst->dev->quirks && inst->dev->quirks->rc_vbv_div10)
++		vbv_size = max(vbv_size / 10, 1U);
++
+ 	reg_val = p_open_param->rc_enable |
+ 		(p_param->hvs_qp_enable << 2) |
+ 		(p_param->hvs_qp_scale << 4) |
+ 		((p_param->initial_rc_qp & 0x3F) << 14) |
+-		(p_open_param->vbv_buffer_size << 20);
++		(vbv_size << 20);
+ 	if (inst->std == W_AVC_ENC)
+ 		reg_val |= (p_param->mb_level_rc_enable << 1);
+ 	else if (inst->std == W_HEVC_ENC)
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -757,6 +757,20 @@
+  * @no_sleep: do not put the VPU to sleep nor gate its clocks at runtime suspend
+  * @avc_hevc_intra_param: the firmware parses ENC_SEQ_INTRA_PARAM of an AVC
+  *	instance in the HEVC layout
++ * @avc_intra_param_bit14: set bit 14 of ENC_SEQ_INTRA_PARAM of an AVC
++ *	instance (with @avc_hevc_intra_param). The vendor driver always sets it.
++ *	With rate control disabled and the bit clear the P frames ignore the
++ *	fixed QP (about 1.1 MB per 1080p frame at QP 25), with the bit set they
++ *	are bounded (about 12.6 KB at QP 25 and 40). Meaning unknown
++ * @rc_vbv_div10: the firmware takes the VBV buffer size field of
++ *	ENC_SEQ_RC_PARAM (bits 20+) in units of 10 (the vendor driver writes
++ *	the value divided by 10)
++ * @rc_mb_level_default: MB-level rate control is enabled by default. Without
++ *	it the I frames are about 1 MB regardless of the VBV size
++ *
++ * Both rate control quirks are firmware 175586 observations on the SSC338Q
++ * (H.264, 1080p): with MB-level RC the I frame size scales with the raw VBV
++ * field (100 -> 148 KB, 200 -> 226 KB, 300 -> 289 KB, 1000 -> 648 KB).
+  */
+ struct wave5_vpu_quirks {
+ 	u32 product_code;
+@@ -770,6 +784,9 @@
+ 	bool seq_done_in_cmd_done;
+ 	bool no_sleep;
+ 	bool avc_hevc_intra_param;
++	bool avc_intra_param_bit14;
++	bool rc_vbv_div10;
++	bool rc_mb_level_default;
+ };
+ 
+ struct vpu_device {
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -552,6 +552,9 @@
+ 	.has_bridge = true,
+ 	.seq_done_in_cmd_done = true,
+ 	.avc_hevc_intra_param = true,
++	.avc_intra_param_bit14 = true,
++	.rc_vbv_div10 = true,
++	.rc_mb_level_default = true,
+ };
+ 
+ static const struct wave5_match_data sstar_ssc338q_wave521_data = {
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -1839,7 +1839,8 @@
+ 			  0, 1, 1, 0);
+ 	v4l2_ctrl_new_std(v4l2_ctrl_hdl, &wave5_vpu_enc_ctrl_ops,
+ 			  V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE,
+-			  0, 1, 1, 0);
++			  0, 1, 1,
++			  inst->dev->quirks && inst->dev->quirks->rc_mb_level_default);
+ 	v4l2_ctrl_new_std(v4l2_ctrl_hdl, &wave5_vpu_enc_ctrl_ops,
+ 			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 1);
+ 	v4l2_ctrl_new_std(v4l2_ctrl_hdl, &wave5_vpu_enc_ctrl_ops,

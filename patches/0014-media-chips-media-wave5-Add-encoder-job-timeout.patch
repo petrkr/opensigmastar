@@ -1,0 +1,195 @@
+From: Petr Kracík <petrkr@petrkr.net>
+Subject: [PATCH] media: chips-media: wave5: Add encoder job timeout
+
+If the firmware never reports the end of a picture, the m2m job started by
+wave5_vpu_enc_device_run() stays pending forever. Closing the device node
+then blocks in v4l2_m2m_cancel_job() waiting for that job, and the process
+hangs in uninterruptible sleep.
+
+Arm a delayed work when an encode job is started and cancel it when the
+job is finished. If it expires, return the source and capture buffers with
+VB2_BUF_STATE_ERROR, move the instance to the STOP state and finish the m2m
+job, so that the file can be released and the streams can be restarted. The
+firmware instance is not touched: the state of a stalled picture is not
+known and there is no per instance reset, while resetting the whole VPU
+would affect all other instances.
+
+While at it, make start_encode() return an error when the firmware refused
+to start the picture and the buffers were already returned. It returned
+0, so device_run() left the job pending although no interrupt could ever
+finish it.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Petr Kracík <petrkr@petrkr.net>
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -851,6 +851,8 @@
+ 	enum frame_buffer_format output_format;
+ 	bool cbcr_interleave;
+ 	bool nv21;
++	bool job_active; /* an encode job was started and has not finished yet */
++	struct delayed_work job_timeout_work;
+ 	bool eos;
+ 	bool sent_eos; /* check if EOS is sent to application */
+ 	bool retry; /* retry to feed bitstream if failure reason is WAVE5_SYSERR_QUEUEING_FAIL*/
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuconfig.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuconfig.h
+@@ -58,6 +58,7 @@
+ 
+ //  application specific configuration
+ #define VPU_ENC_TIMEOUT                 60000
++#define VPU_ENC_JOB_TIMEOUT_MS          2000
+ #define VPU_DEC_TIMEOUT                 60000
+ #define VPU_DEC_STOP_TIMEOUT            300
+ 
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -239,14 +239,69 @@
+ 		dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
+ 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+ 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
+-	} else {
+-		dev_dbg(inst->dev->dev, "%s: wave5_vpu_enc_start_one_frame success\n",
+-			__func__);
++		/* Nothing was started, so no interrupt will finish the job */
++		return -EIO;
+ 	}
+ 
++	dev_dbg(inst->dev->dev, "%s: wave5_vpu_enc_start_one_frame success\n",
++		__func__);
++
+ 	return 0;
+ }
+ 
++/*
++ * Fail the running job: return the buffers with an error, stop the instance
++ * and finish the m2m job. Called with dev->irq_lock held and job_active set.
++ *
++ * The state of the firmware instance after an aborted picture is not known,
++ * so the instance is not fed with further pictures. Userspace gets the error
++ * buffers and has to restart the streams, which flushes the report queue and
++ * moves the instance through the normal STOP -> INIT_SEQ path.
++ */
++static void wave5_vpu_enc_abort_job(struct vpu_instance *inst)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
++	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++
++	inst->job_active = false;
++	switch_state(inst, VPU_INST_STATE_STOP);
++
++	src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
++	dst_buf = v4l2_m2m_dst_buf_remove(m2m_ctx);
++	if (src_buf) {
++		if (dst_buf)
++			dst_buf->vb2_buf.timestamp = src_buf->vb2_buf.timestamp;
++		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
++	}
++	if (dst_buf) {
++		vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
++		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
++	}
++
++	v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++}
++
++static void wave5_vpu_enc_job_timeout(struct work_struct *work)
++{
++	struct vpu_instance *inst = container_of(to_delayed_work(work),
++						 struct vpu_instance, job_timeout_work);
++
++	mutex_lock(&inst->dev->irq_lock);
++	if (inst->job_active) {
++		dev_err(inst->dev->dev, "encoder job timed out, aborting\n");
++		wave5_vpu_enc_abort_job(inst);
++	}
++	mutex_unlock(&inst->dev->irq_lock);
++}
++
++/* Called with dev->irq_lock held */
++static void wave5_vpu_enc_job_done(struct vpu_instance *inst)
++{
++	inst->job_active = false;
++	cancel_delayed_work(&inst->job_timeout_work);
++	v4l2_m2m_job_finish(inst->v4l2_m2m_dev, inst->v4l2_fh.m2m_ctx);
++}
++
+ static void wave5_vpu_enc_finish_encode(struct vpu_instance *inst)
+ {
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+@@ -255,6 +310,10 @@
+ 	struct vb2_v4l2_buffer *src_buf = NULL;
+ 	struct vb2_v4l2_buffer *dst_buf = NULL;
+ 
++	/* Stale interrupt, the job was already finished or aborted */
++	if (!inst->job_active)
++		return;
++
+ 	ret = wave5_vpu_enc_get_output_info(inst, &enc_output_info);
+ 	if (ret) {
+ 		dev_dbg(inst->dev->dev,
+@@ -292,11 +351,11 @@
+ 
+ 		v4l2_event_queue_fh(&inst->v4l2_fh, &vpu_event_eos);
+ 
+-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++		wave5_vpu_enc_job_done(inst);
+ 	} else {
+ 		if (!dst_buf) {
+ 			dev_warn(inst->dev->dev, "No bitstream buffer.");
+-			v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++			wave5_vpu_enc_job_done(inst);
+ 			return;
+ 		}
+ 
+@@ -321,7 +380,7 @@
+ 		dev_dbg(inst->dev->dev, "%s: frame_cycle %8u\n",
+ 			__func__, enc_output_info.frame_cycle);
+ 
+-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++		wave5_vpu_enc_job_done(inst);
+ 	}
+ }
+ 
+@@ -1530,8 +1589,13 @@
+ 	pm_runtime_resume_and_get(inst->dev->dev);
+ 	switch (inst->state) {
+ 	case VPU_INST_STATE_PIC_RUN:
++		inst->job_active = true;
++		schedule_delayed_work(&inst->job_timeout_work,
++				      msecs_to_jiffies(VPU_ENC_JOB_TIMEOUT_MS));
+ 		ret = start_encode(inst, &fail_res);
+ 		if (ret) {
++			inst->job_active = false;
++			cancel_delayed_work(&inst->job_timeout_work);
+ 			if (ret == -EINVAL)
+ 				dev_err(inst->dev->dev,
+ 					"Frame encoding on m2m context (%p), fail: %d (res: %d)\n",
+@@ -1611,6 +1675,7 @@
+ 	v4l2_fh_add(&inst->v4l2_fh, filp);
+ 
+ 	INIT_LIST_HEAD(&inst->list);
++	INIT_DELAYED_WORK(&inst->job_timeout_work, wave5_vpu_enc_job_timeout);
+ 
+ 	inst->v4l2_m2m_dev = inst->dev->v4l2_m2m_enc_dev;
+ 	inst->v4l2_fh.m2m_ctx =
+@@ -1813,9 +1878,17 @@
+ 	return ret;
+ }
+ 
++static int wave5_vpu_enc_close_inst(struct vpu_instance *inst, u32 *fail_res)
++{
++	/* The job has been finished or aborted by v4l2_m2m_ctx_release() */
++	cancel_delayed_work_sync(&inst->job_timeout_work);
++
++	return wave5_vpu_enc_close(inst, fail_res);
++}
++
+ static int wave5_vpu_enc_release(struct file *filp)
+ {
+-	return wave5_vpu_release_device(filp, wave5_vpu_enc_close, "encoder");
++	return wave5_vpu_release_device(filp, wave5_vpu_enc_close_inst, "encoder");
+ }
+ 
+ static const struct v4l2_file_operations wave5_vpu_enc_fops = {

@@ -1,0 +1,32 @@
+From: Petr Kracík <petrkr@petrkr.net>
+Subject: [PATCH] media: chips-media: wave5: Disable the encoder line buffer interrupt
+
+wave5_set_enc_open_param() sets line_buf_int_en. The driver hands the
+firmware a single capture buffer per picture (ENC_BS_START_ADDR and
+ENC_BS_SIZE) and has no way to provide more space while a picture is being
+encoded, as W5_UPDATE_BS is only used by the decoder.
+
+With the interrupt enabled, a picture that does not fit into the capture
+buffer makes the firmware raise BSBUF_FULL. Nothing answers it, so the job
+never finishes, the instance stays busy, closing it fails and the VPU needs
+a reboot. Measured on SSC338Q (WAVE521C): a 1080p H.264 keyframe of about
+1 MB encoded into a 777600 byte capture buffer stalls this way. With the
+interrupt disabled the firmware completes the picture, truncated to the
+capture buffer size, and continues with the next one.
+
+Do not enable the line buffer interrupt.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Petr Kracík <petrkr@petrkr.net>
+---
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-enc.c
+@@ -1245,7 +1245,7 @@
+ 	open_param->wave_param.rdo_skip = 1;
+ 	open_param->wave_param.lambda_scaling_enable = 1;
+ 
+-	open_param->line_buf_int_en = true;
++	open_param->line_buf_int_en = false;
+ 	open_param->pic_width = inst->conf_win.width;
+ 	open_param->pic_height = inst->conf_win.height;
+ 	open_param->frame_rate_info = inst->frame_rate;

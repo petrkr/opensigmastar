@@ -63,8 +63,9 @@ load mi_sys cmdQBufSize=768 logBufSize=256 bEnableMmu=0
 # no mi_ai/mi_ao: replaced by ALSA, see README
 # no mi_mipitx, mi_shadow, mi_divp: not used by the stream (tested); mi_rgn
 # and mi_ldc are load dependencies of mi_vpe; no mi_venc: H.264 comes from
-# the mainline wave5 encoder, JPEG from sstar-jpe
-for n in mi_rgn mi_ldc mi_sensor mi_vif mi_vpe; do
+# the mainline wave5 encoder, JPEG from sstar-jpe; no mi_sensor: osm_pipe
+# calls the MHal_SNR_* sensor layer in mhal directly
+for n in mi_rgn mi_ldc mi_vif mi_vpe; do
 	load $n
 done
 

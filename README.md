@@ -74,7 +74,7 @@ Which implementation exists for each part of the camera stack; the
 | ISP, IQ, AE/AWB | `mhal`, `mi_vpe` | - | - (`osm_isp` only loads the tuning bin) | vendor |
 | JPE (JPEG encoder) | `mhal`, `mi_venc` | - | `JPE=own` (YUYV, any size mi_venc accepts) | own |
 | VENC (H.264) | `mhal`, `mi_venc`, `chagall.bin` | `wave5` (`patches/0005`-`0013`; H.264 from userspace via m2m, NV12 from `osm_v4l2` by dmabuf) | `mi_venc` not loaded by `osm-load.sh` (no V4L2 node uses it) | mainline (wave5), vendor (`mi_venc`) |
-| `MI_*` layer | `mi_sys`, `mi_sensor`, `mi_vif`, `mi_vpe`, `mi_venc` (userspace MI apps only) | - | - | vendor |
+| `MI_*` layer | `mi_sys`, `mi_sensor`, `mi_vif`, `mi_vpe`, `mi_venc` (userspace MI apps only; `mi_sensor` is not loaded by `osm-load.sh`) | - | - | vendor |
 | 4.9 ABI for the blobs | - | - | `osm_compat`, `osm_sstar` | own |
 | Pipeline, V4L2 nodes | - | - | `osm_pipe`, `osm_v4l2` (NV12 per port + ISP stats) | own |
 | Audio | `mi_ai`, `mi_ao` (not used) | `sstar-bach`: capture; no playback | - | mainline |
@@ -94,7 +94,7 @@ that option on the camera.
 | `mhal` (1.69 MB) | All hardware drivers: CSI/VIF, ISP + IQ + AE/AWB, scaler, LDC, DIP, GOP, JPE and VENC host, CMDQ, display, audio, sensor registry | Loaded as-is by default; partly replaced via relink cuts (the code stays inside `mhal.ko`): CMDQ (`CMDQ=own`, passes, default), VIF + CSI (`VIF=own`, passes, 4-lane CSI only, default), SCL (`SCL=own`, partial: 4K input only, outputs any even size from 1:1 to 6:1 down-scale per axis (1:1 only in both axes); ports 0, 1 and 2 alone, port 0 + port 1, port 0 + port 2 and ports 0 + 1 + 2 (port 2 behind port 1), NV12 or YUYV, pass; default), JPE (`JPE=own`, passes, YUYV, any size mi_venc accepts (width multiple of 8, even height, up to 3840x2176); default; `JPE=shim` logging shim) | Every stage; ISP, AE/AWB and VENC stay vendor |
 | `mi_common` (11 KB) | `MI_DEVICE_*` register helper, char device/proc glue | Loaded as-is | Dependency of all `mi_*` |
 | `mi_sys` (479 KB) | Buffer pools, port binding, PTS/FRC, CMDQ service | Loaded as-is | Used by `osm_pipe` (`MI_SYS_*`) and by userspace via ioctl |
-| `mi_sensor` (30 KB) | `MI_SNR_*` over the `MHal_SNR_*` sensor layer | Loaded as-is | Used by `osm_pipe` (`MI_SNR_*`); dependency of `mi_vif`/`mi_vpe` |
+| `mi_sensor` (30 KB) | `MI_SNR_*` over the `MHal_SNR_*` sensor layer | Built, not loaded | Replaced by direct `MHal_SNR_*` calls (in `mhal`) from `osm_pipe`; not a dependency of `mi_vif`/`mi_vpe` |
 | `sensor_imx415_mipi` (31 KB) | IMX415 plug-in: init tables, gain/shutter, modes | Fully replaced by the mainline `imx415` driver through `osm_snr_v4l2` with `SENSOR=mainline` (3840x2160@20 linear only; passes; default). Vendor module with `SENSOR=vendor` | Registers into the `mhal` sensor registry |
 | `mi_vif` (76 KB) | `MI_VIF_*` over the VIF/CSI hardware | Loaded as-is; its `MHal_VIF_*` backend can be replaced inside `mhal` (`VIF=own`) | Used by `osm_pipe` (`MI_VIF_*`) |
 | `mi_vpe` (215 KB) | ISP and scaler channel management, `MI_VPE_*IspApiData` | Loaded as-is; scaler backend partly replaceable (`SCL=own`) | Used by `osm_pipe` (`MI_VPE_*`); ISP entry point for the tuning bin |
@@ -114,7 +114,7 @@ Our modules:
 - `osm_isp`: loader that applies the ISP tuning bin (`imx415.bin`) through the vendor ISP API.
 - `osm_snr_v4l2`: `mhal` sensor plug-in that drives the mainline `imx415` V4L2 sub-device (`SENSOR=mainline`).
 - `osm_cmdq`: driver for the four CMDQ engines behind `MHAL_CMDQ_*` (`CMDQ=own`, loaded before `mhal`).
-- `osm_pipe`: in-kernel sensor, VIF, VPE (ISP + scaler) pipeline built from the vendor `MI_*` implementation entry points.
+- `osm_pipe`: in-kernel sensor, VIF, VPE (ISP + scaler) pipeline built from the vendor `MI_*` implementation entry points (VIF, VPE, sys) and the `MHal_SNR_*` sensor layer.
 - `osm_v4l2`: V4L2 capture device on top of `osm_pipe`: one multi-planar NV12 / NV12M node per VPE port (`osm_v4l2 port0`, `port1`, `port2`, independent sizes, streaming simultaneously; port 2 is cascaded behind port 1: while port 1 runs, port 2 must be a down-scale of the port 1 size), and an ISP statistics node (`osm_v4l2 stats`). With `wave5` loaded first: `/dev/video0` wave5 (H.264 m2m), `video1` port0, `video2` port1, `video3` port2, `video4` stats.
 - `mhal_vif_own.c`, `mhal_scl_own.c`: own VIF/CSI and SCL code linked into `mhal.ko` (`VIF=own`, `SCL=own`).
 - `mhal_cmdq_shim.c`, `mhal_vif_shim.c`, `mhal_scl_shim.c`, `mhal_jpe_shim.c`: logging/diagnostic shims linked into `mhal.ko` that forward to the vendor code (`CMDQ=shim`, `VIF=shim`, `SCL=shim`, `JPE=shim`).

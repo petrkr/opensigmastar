@@ -34,7 +34,7 @@ static uint dump_frames = 2;
 module_param(dump_frames, uint, 0644);
 MODULE_PARM_DESC(dump_frames, "log the raw mi_sys buffer info of the first N frames");
 
-/* vendor entry points: MI kernel API (exported) and MI_*_IMPL (osm exports) */
+/* vendor entry points: MI kernel API (exported), MI_*_IMPL (osm exports), MHal_SNR_* (mhal) */
 extern int MI_VIF_SetDevAttr(u32 dev, const void *attr);
 extern int MI_VIF_EnableDev(u32 dev);
 extern int MI_VIF_DisableDev(u32 dev);
@@ -51,22 +51,20 @@ extern int MI_VPE_EnablePort(u32 chn, u32 port);
 extern int MI_VPE_DisablePort(u32 chn, u32 port);
 extern int MI_SYS_IMPL_Init(void);
 extern int MI_SYS_IMPL_Exit(void);
-extern int MI_SNR_IMPL_Init(void);
-extern int MI_SNR_IMPL_DeInit(void);
 extern int MI_VIF_IMPL_Init(void);
 extern int MI_VIF_IMPL_DeInit(void);
 extern int MI_VPE_IMPL_Init(void);
 extern int MI_VPE_IMPL_DeInit(void);
-extern int MI_SNR_IMPL_SetPlaneMode(u32 snr, u8 on);
-extern int MI_SNR_IMPL_QueryResCount(u32 snr, u32 *count);
-extern int MI_SNR_IMPL_GetRes(u32 snr, u8 idx, void *res);
-extern int MI_SNR_IMPL_SetRes(u32 snr, u8 idx);
-extern int MI_SNR_IMPL_SetFps(u32 snr, u32 fps);
-extern int MI_SNR_IMPL_SetOrien(u32 snr, u8 mirror, u8 flip);
-extern int MI_SNR_IMPL_GetPadInfo(u32 snr, void *pad);
-extern int MI_SNR_IMPL_GetPlaneInfo(u32 snr, u32 plane, void *info);
-extern int MI_SNR_IMPL_Enable(u32 snr);
-extern int MI_SNR_IMPL_Disable(u32 snr);
+extern int MHal_SNR_SetPlaneMode(u32 pad, u8 on);
+extern int MHal_SNR_QueryResCount(u32 pad, u32 *count);
+extern int MHal_SNR_GetRes(u32 pad, u8 idx, void *res);
+extern int MHal_SNR_SetRes(u32 pad, u8 idx);
+extern int MHal_SNR_SetFPS(u32 pad, u32 fps);
+extern int MHal_SNR_SetOrien(u32 pad, u8 mirror, u8 flip);
+extern int MHal_SNR_GetInfo(u32 pad, void *info);
+extern int MHal_SNR_GetPlaneInfo(u32 pad, u32 plane, void *info);
+extern int MHal_SNR_SensorEnable(u32 pad);
+extern int MHal_SNR_SensorDisable(u32 pad);
 extern int MI_SYS_IMPL_BindChnPort2(const void *src, const void *dst, u32 sfps,
 				    u32 dfps, u32 link, u32 param);
 extern int MI_SYS_IMPL_UnBindChnPort(const void *src, const void *dst);
@@ -87,6 +85,9 @@ extern int mi_sys_ChnOutputPortPutBuf(int handle);
 #define BAYER_END		12
 #define VPE_MODE_REALTIME	0x18
 #define LINK_REALTIME		4
+
+/* MHal sensor pixel formats are 0x28 + bayer id (0..11); anything else is BAYER_END */
+#define MHAL_PIXEL_BAYER_BASE	0x28
 
 /* MI_SYS_ChnPort: module, device, channel, port */
 struct chn_port {
@@ -133,6 +134,26 @@ struct vpe_port_mode {
 	u32 pixfmt, compress;
 };
 
+/* MHal_SNR_GetRes result (64 bytes): mode size, frame rate range, crop origin */
+struct snr_res {
+	u32 w, h, max_fps, min_fps, x, y;
+	u32 rest[10];
+};
+
+/* MHal_SNR_GetInfo result (80 bytes): interface at 0, MIPI input format at 20 */
+struct snr_pad {
+	u32 intf, rsvd[4], input;
+	u32 rest[14];
+};
+
+/* MHal_SNR_GetPlaneInfo result (72 bytes): capture rect, pixel format, precision, sensor name */
+struct snr_plane {
+	u16 x, y, w, h;
+	u32 pixel, prec, rsvd[2];
+	char name[32];
+	u32 rest[4];
+};
+
 #define VPE_NPORTS		3
 /* own SCL limits: at most 6:1 down-scale per axis, 1:1 only in both axes */
 #define VPE_MAX_DOWN		6
@@ -140,6 +161,7 @@ struct vpe_port_mode {
 struct pipe {
 	struct mutex lock;
 	bool up;		/* sensor, VIF and the VPE channel run */
+	bool snr_on;		/* sensor streaming (MHal_SNR_SensorEnable done) */
 	bool bound;		/* VIF -> VPE bound */
 	u32 ports;		/* VPE ports in use (bit per port) */
 	u32 size_w[VPE_NPORTS], size_h[VPE_NPORTS];	/* size of the running ports */
@@ -154,7 +176,7 @@ struct pipe {
 	s32 ctl_val[OSM_CTRL_NUM];
 	u8 *iq_orig[3];		/* IQ structs as the bin left them (brightness, contrast, saturation) */
 	u8 *awb_attr;		/* AWB_SetAttr struct as last written */
-	int inits;		/* IMPL_Init calls done: 0..4 */
+	int inits;		/* IMPL_Init calls done: 0..3 */
 };
 
 static struct pipe pipe_state;
@@ -199,17 +221,27 @@ static int mi_check(const char *what, int ret)
 	mi_check(what, _r);			\
 } while (0)
 
+/* the sensor is only stopped when this driver started it */
+static void snr_disable(struct pipe *p)
+{
+	int r;
+
+	if (!p->snr_on)
+		return;
+	MI(r, MHal_SNR_SensorDisable(p->snr));
+	if (!mi_check("SNR Disable", r))
+		p->snr_on = false;
+}
+
 /* the "open" of the MI devices stays for the life of the module */
 static void pipe_deinit(struct pipe *p)
 {
 	int r;
 
-	if (p->inits > 3)
-		MI(r, MI_VPE_IMPL_DeInit());
 	if (p->inits > 2)
-		MI(r, MI_VIF_IMPL_DeInit());
+		MI(r, MI_VPE_IMPL_DeInit());
 	if (p->inits > 1)
-		MI(r, MI_SNR_IMPL_DeInit());
+		MI(r, MI_VIF_IMPL_DeInit());
 	if (p->inits > 0)
 		MI(r, MI_SYS_IMPL_Exit());
 	p->inits = 0;
@@ -219,13 +251,17 @@ static void pipe_deinit(struct pipe *p)
 static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 {
 	struct scratch {
-		u8 pad[256], plane[256], res[256];
+		struct snr_pad pad;
+		struct snr_plane plane;
+		struct snr_res res;
 		struct vif_dev_attr dev;
 		struct vif_port_attr port;
 		struct vpe_chn_attr chn;
 		struct vpe_chn_param param;
 	} *sc;
-	u8 *pad, *plane, *res;
+	struct snr_pad *pad;
+	struct snr_plane *plane;
+	struct snr_res *res;
 	struct vif_dev_attr *dev;
 	struct vif_port_attr *port;
 	struct vpe_chn_attr *chn;
@@ -236,9 +272,9 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
 	if (!sc)
 		return -ENOMEM;
-	pad = sc->pad;
-	plane = sc->plane;
-	res = sc->res;
+	pad = &sc->pad;
+	plane = &sc->plane;
+	res = &sc->res;
 	dev = &sc->dev;
 	port = &sc->port;
 	chn = &sc->chn;
@@ -258,22 +294,17 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 	if (!p->inits) {
 		STEP(ret, "SYS Init", MI_SYS_IMPL_Init());
 		p->inits = 1;
-		STEP(ret, "SNR Init", MI_SNR_IMPL_Init());
-		p->inits = 2;
 		STEP(ret, "VIF Init", MI_VIF_IMPL_Init());
-		p->inits = 3;
+		p->inits = 2;
 		STEP(ret, "VPE Init", MI_VPE_IMPL_Init());
-		p->inits = 4;
+		p->inits = 3;
 	}
-	STEP(ret, "SNR SetPlaneMode", MI_SNR_IMPL_SetPlaneMode(p->snr, 0));
-	STEP(ret, "SNR QueryResCount", MI_SNR_IMPL_QueryResCount(p->snr, &count));
+	STEP(ret, "SNR SetPlaneMode", MHal_SNR_SetPlaneMode(p->snr, 0));
+	STEP(ret, "SNR QueryResCount", MHal_SNR_QueryResCount(p->snr, &count));
 	/* first sensor mode that covers the output size at this frame rate */
 	for (i = 0; i < count; i++) {
-		u16 *crop = (u16 *)res;	/* x, y, w, h */
-		u32 *fp = (u32 *)res;	/* fp[3] = max fps */
-
-		STEP(ret, "SNR GetRes", MI_SNR_IMPL_GetRes(p->snr, i, res));
-		if (crop[2] >= width && crop[3] >= height && fp[3] >= fps) {
+		STEP(ret, "SNR GetRes", MHal_SNR_GetRes(p->snr, i, res));
+		if (res->w >= width && res->h >= height && res->max_fps >= fps) {
 			idx = i;
 			break;
 		}
@@ -283,37 +314,36 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 		ret = -EINVAL;
 		goto out;
 	}
-	STEP(ret, "SNR SetRes", MI_SNR_IMPL_SetRes(p->snr, idx));
-	STEP(ret, "SNR SetFps", MI_SNR_IMPL_SetFps(p->snr, fps));
-	STEP(ret, "SNR SetOrien", MI_SNR_IMPL_SetOrien(p->snr, 0, 0));
-	STEP(ret, "SNR GetPadInfo", MI_SNR_IMPL_GetPadInfo(p->snr, pad));
-	STEP(ret, "SNR GetPlaneInfo", MI_SNR_IMPL_GetPlaneInfo(p->snr, 0, plane));
-	STEP(ret, "SNR Enable", MI_SNR_IMPL_Enable(p->snr));
+	STEP(ret, "SNR SetRes", MHal_SNR_SetRes(p->snr, idx));
+	STEP(ret, "SNR SetFps", MHal_SNR_SetFPS(p->snr, fps));
+	STEP(ret, "SNR SetOrien", MHal_SNR_SetOrien(p->snr, 0, 0));
+	STEP(ret, "SNR GetPadInfo", MHal_SNR_GetInfo(p->snr, pad));
+	STEP(ret, "SNR GetPlaneInfo", MHal_SNR_GetPlaneInfo(p->snr, 0, plane));
+	STEP(ret, "SNR Enable", MHal_SNR_SensorEnable(p->snr));
+	p->snr_on = true;
 
-	/* plane info: capt rect u16 x/y/w/h at 36, bayer 44, precision 48 */
 	{
-		u16 *capt = (u16 *)(plane + 36);
-		u32 bayer = *(u32 *)(plane + 44), prec = *(u32 *)(plane + 48);
+		u32 off = plane->pixel - MHAL_PIXEL_BAYER_BASE;
+		u32 bayer = off < BAYER_END ? off : BAYER_END;
 
-		pixfmt = PIXFMT_RGB_BAYER + prec * BAYER_END + bayer;
-		port->x = capt[0];
-		port->y = capt[1];
-		port->w = capt[2];
-		port->h = capt[3];
-		port->dest_w = capt[2];
-		port->dest_h = capt[3];
-		chn->w = capt[2];
-		chn->h = capt[3];
-		p->base_w = capt[2];
-		p->base_h = capt[3];
-		pr_info("osm_pipe: sensor %.32s %ux%u bayer %u prec %u\n", plane + 4,
-			capt[2], capt[3], bayer, prec);
+		pixfmt = PIXFMT_RGB_BAYER + plane->prec * BAYER_END + bayer;
+		port->x = plane->x;
+		port->y = plane->y;
+		port->w = plane->w;
+		port->h = plane->h;
+		port->dest_w = plane->w;
+		port->dest_h = plane->h;
+		chn->w = plane->w;
+		chn->h = plane->h;
+		p->base_w = plane->w;
+		p->base_h = plane->h;
+		pr_info("osm_pipe: sensor %.32s %ux%u bayer %u prec %u\n", plane->name,
+			plane->w, plane->h, bayer, plane->prec);
 	}
-	/* pad info: interface at 4, MIPI input format at 20 */
 	dev->intf = INTF_MIPI;
 	dev->work = VIF_WORK_RGB_REALTIME;
 	dev->edge = EDGE_DOUBLE;
-	dev->input = *(u32 *)(pad + 20);
+	dev->input = pad->input;
 	STEP(ret, "VIF SetDevAttr", MI_VIF_SetDevAttr(0, dev));
 	STEP(ret, "VIF EnableDev", MI_VIF_EnableDev(0));
 	port->pixfmt = pixfmt;
@@ -336,7 +366,7 @@ fail:
 	DOWN("VPE DestroyChannel", MI_VPE_DestroyChannel(0));
 	DOWN("VIF DisableChnPort", MI_VIF_DisableChnPort(0, 0));
 	DOWN("VIF DisableDev", MI_VIF_DisableDev(0));
-	DOWN("SNR Disable", MI_SNR_IMPL_Disable(p->snr));
+	snr_disable(p);
 out:
 	kfree(sc);
 	return ret;
@@ -352,7 +382,7 @@ static void base_down(struct pipe *p)
 	DOWN("VPE DestroyChannel", MI_VPE_DestroyChannel(0));
 	DOWN("VIF DisableChnPort", MI_VIF_DisableChnPort(0, 0));
 	DOWN("VIF DisableDev", MI_VIF_DisableDev(0));
-	DOWN("SNR Disable", MI_SNR_IMPL_Disable(p->snr));
+	snr_disable(p);
 	p->up = false;
 }
 

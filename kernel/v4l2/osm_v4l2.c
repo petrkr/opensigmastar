@@ -411,7 +411,7 @@ static void osm_return_bufs(struct osm_node *n, enum vb2_buffer_state st)
  * the sensor gain with 1024 = 1.0x (V4L2 leaves the unit open). The
  * auto cluster (mode, time, gain) is volatile: time and gain read back what
  * the AE chose. Bias is an integer menu in nominal milli-EV (the vendor
- * scale is not calibrated in stops, see osm_pipe.c).
+ * scale is not calibrated in stops, see osm_pipe_main.c).
  */
 #define OSM_EXP_UNIT_US		100
 #define OSM_GAIN_MIN		1024

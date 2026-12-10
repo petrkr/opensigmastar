@@ -7,7 +7,7 @@
 /*
  * Image controls of the backend (3A of the kernel ISP). Units are the
  * backend's own, not V4L2's: exposure in us, gain as a fixed-point
- * multiplier with 1024 = 1.0x, bias in nominal milli-EV (see osm_pipe.c),
+ * multiplier with 1024 = 1.0x, bias in nominal milli-EV (see osm_pipe_main.c),
  * flicker as a mode. Values are accepted only while the pipeline runs.
  */
 enum osm_ctrl {

@@ -10,6 +10,11 @@
  * Needs the vendor stack loaded (scripts/osm-load.sh, no userspace
  * libraries): the kernel 3A in mhal runs the exposure, the ISP tuning bin
  * is applied with osm_isp_load_bin() once the pipeline runs.
+ *
+ * Two pipelines, chosen at load time with vpe=: "vendor" (default, the code in
+ * this file: mi_sys/mi_vif/mi_vpe) or "own" (osm_vpe.c: the same hardware
+ * driven through the mhal entry points only, no mi_* module needed; port 0,
+ * 1920x1080 NV12, no statistics node). The image controls below are shared.
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -18,11 +23,13 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include "osm_compat.h"
 #include "osm_isp.h"
 #include "osm_sstar.h"
 #include "osm_v4l2.h"
 #include "osm_v4l2_meta.h"
+#include "osm_vpe.h"
 
 static uint sensor;
 module_param(sensor, uint, 0444);
@@ -30,31 +37,39 @@ MODULE_PARM_DESC(sensor, "sensor pad (default 0)");
 static char isp_bin[128];
 module_param_string(isp_bin, isp_bin, sizeof(isp_bin), 0444);
 MODULE_PARM_DESC(isp_bin, "ISP tuning bin (firmware name) applied at stream start, e.g. sstar/imx415.bin");
+static char vpe_mode[8] = "vendor";
+module_param_string(vpe, vpe_mode, sizeof(vpe_mode), 0444);
+MODULE_PARM_DESC(vpe, "pipeline: mi (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: port 0 1920x1080 NV12, no stats node)");
+static bool own;	/* vpe=own */
 static uint dump_frames = 2;
 module_param(dump_frames, uint, 0644);
 MODULE_PARM_DESC(dump_frames, "log the raw mi_sys buffer info of the first N frames");
 
-/* vendor entry points: MI kernel API (exported), MI_*_IMPL (osm exports), MHal_SNR_* (mhal) */
-extern int MI_VIF_SetDevAttr(u32 dev, const void *attr);
-extern int MI_VIF_EnableDev(u32 dev);
-extern int MI_VIF_DisableDev(u32 dev);
-extern int MI_VIF_SetChnPortAttr(u32 chn, u32 port, const void *attr);
-extern int MI_VIF_EnableChnPort(u32 chn, u32 port);
-extern int MI_VIF_DisableChnPort(u32 chn, u32 port);
-extern int MI_VPE_CreateChannel(u32 chn, const void *attr);
-extern int MI_VPE_DestroyChannel(u32 chn);
-extern int MI_VPE_SetChannelParam(u32 chn, const void *param);
-extern int MI_VPE_StartChannel(u32 chn);
-extern int MI_VPE_StopChannel(u32 chn);
-extern int MI_VPE_SetPortMode(u32 chn, u32 port, const void *mode);
-extern int MI_VPE_EnablePort(u32 chn, u32 port);
-extern int MI_VPE_DisablePort(u32 chn, u32 port);
-extern int MI_SYS_IMPL_Init(void);
-extern int MI_SYS_IMPL_Exit(void);
-extern int MI_VIF_IMPL_Init(void);
-extern int MI_VIF_IMPL_DeInit(void);
-extern int MI_VPE_IMPL_Init(void);
-extern int MI_VPE_IMPL_DeInit(void);
+/*
+ * vendor entry points: MI kernel API (exported), MI_*_IMPL (osm exports), MHal_SNR_* (mhal).
+ * The MI symbols are weak so that the module also loads without the mi_* modules (vpe=own);
+ * with vpe=vendor osm_pipe_init() checks that they were resolved (mi_present()).
+ */
+extern int MI_VIF_SetDevAttr(u32 dev, const void *attr) __weak;
+extern int MI_VIF_EnableDev(u32 dev) __weak;
+extern int MI_VIF_DisableDev(u32 dev) __weak;
+extern int MI_VIF_SetChnPortAttr(u32 chn, u32 port, const void *attr) __weak;
+extern int MI_VIF_EnableChnPort(u32 chn, u32 port) __weak;
+extern int MI_VIF_DisableChnPort(u32 chn, u32 port) __weak;
+extern int MI_VPE_CreateChannel(u32 chn, const void *attr) __weak;
+extern int MI_VPE_DestroyChannel(u32 chn) __weak;
+extern int MI_VPE_SetChannelParam(u32 chn, const void *param) __weak;
+extern int MI_VPE_StartChannel(u32 chn) __weak;
+extern int MI_VPE_StopChannel(u32 chn) __weak;
+extern int MI_VPE_SetPortMode(u32 chn, u32 port, const void *mode) __weak;
+extern int MI_VPE_EnablePort(u32 chn, u32 port) __weak;
+extern int MI_VPE_DisablePort(u32 chn, u32 port) __weak;
+extern int MI_SYS_IMPL_Init(void) __weak;
+extern int MI_SYS_IMPL_Exit(void) __weak;
+extern int MI_VIF_IMPL_Init(void) __weak;
+extern int MI_VIF_IMPL_DeInit(void) __weak;
+extern int MI_VPE_IMPL_Init(void) __weak;
+extern int MI_VPE_IMPL_DeInit(void) __weak;
 extern int MHal_SNR_SetPlaneMode(u32 pad, u8 on);
 extern int MHal_SNR_QueryResCount(u32 pad, u32 *count);
 extern int MHal_SNR_GetRes(u32 pad, u8 idx, void *res);
@@ -66,11 +81,11 @@ extern int MHal_SNR_GetPlaneInfo(u32 pad, u32 plane, void *info);
 extern int MHal_SNR_SensorEnable(u32 pad);
 extern int MHal_SNR_SensorDisable(u32 pad);
 extern int MI_SYS_IMPL_BindChnPort2(const void *src, const void *dst, u32 sfps,
-				    u32 dfps, u32 link, u32 param);
-extern int MI_SYS_IMPL_UnBindChnPort(const void *src, const void *dst);
-extern int MI_SYS_IMPL_SetChnOutputPortDepth(const void *port, u32 user, u32 buf);
-extern int mi_sys_ChnOutputPortGetBufPa(const void *port, void *info, int *handle);
-extern int mi_sys_ChnOutputPortPutBuf(int handle);
+				    u32 dfps, u32 link, u32 param) __weak;
+extern int MI_SYS_IMPL_UnBindChnPort(const void *src, const void *dst) __weak;
+extern int MI_SYS_IMPL_SetChnOutputPortDepth(const void *port, u32 user, u32 buf) __weak;
+extern int mi_sys_ChnOutputPortGetBufPa(const void *port, void *info, int *handle) __weak;
+extern int mi_sys_ChnOutputPortPutBuf(int handle) __weak;
 
 #define MI_ERR_NOBUF		0xa009200d	/* no buffer on the port */
 
@@ -221,6 +236,16 @@ static int mi_check(const char *what, int ret)
 	mi_check(what, _r);			\
 } while (0)
 
+/* start of a pipeline: the 3A does not take controls yet, forget what the last run cached */
+static void ctl_reset(struct pipe *p)
+{
+	mutex_lock(&p->ctl_lock);
+	p->ctl_ready = false;
+	p->ctl_mask = 0;
+	iq_orig_drop(p);
+	mutex_unlock(&p->ctl_lock);
+}
+
 /* the sensor is only stopped when this driver started it */
 static void snr_disable(struct pipe *p)
 {
@@ -284,11 +309,7 @@ static int base_up(struct pipe *p, u32 width, u32 height, u32 fps)
 	p->vif = (struct chn_port){ MOD_VIF, 0, 0, 0 };
 	p->vpe = (struct chn_port){ MOD_VPE, 0, 0, 0 };
 	p->frames = 0;
-	mutex_lock(&p->ctl_lock);
-	p->ctl_ready = false;
-	p->ctl_mask = 0;
-	iq_orig_drop(p);
-	mutex_unlock(&p->ctl_lock);
+	ctl_reset(p);
 
 	/* what the MI device layer does when a process opens the devices */
 	if (!p->inits) {
@@ -460,6 +481,46 @@ static bool port_size_ok(struct pipe *p, u32 port, u32 w, u32 h)
 	return true;
 }
 
+/*
+ * vpe=own: port 0 at 1920x1080 only. Ports 1/2 need the per-port SCL programming and the
+ * cascade rules (port 2 behind port 1) of the MI path with the buffer layout of those ports,
+ * which E0 shows only through mi_vpe; other port 0 sizes are not backed by a trace.
+ */
+static int own_start(struct pipe *p, u32 port, u32 width, u32 height, u32 fps)
+{
+	int ret;
+
+	if (port != 0) {
+		pr_warn_ratelimited("osm_pipe: vpe=own: port %u is not supported (port 0 only)\n", port);
+		return -EOPNOTSUPP;
+	}
+	if (width != OSM_VPE_W || height != OSM_VPE_H) {
+		pr_warn_ratelimited("osm_pipe: vpe=own: port 0 runs %ux%u only (asked %ux%u)\n",
+				    OSM_VPE_W, OSM_VPE_H, width, height);
+		return -EINVAL;
+	}
+	mutex_lock(&p->lock);
+	if (p->ports & BIT(port)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	p->snr = sensor;
+	p->frames = 0;
+	ctl_reset(p);
+	ret = osm_vpe_up(p->snr, isp_bin, fps);
+	if (!ret) {
+		p->base_w = 3840;
+		p->base_h = 2160;
+		p->size_w[0] = width;
+		p->size_h[0] = height;
+		p->ports = BIT(0);
+		p->up = true;
+	}
+unlock:
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
 static int pipe_start(void *priv, u32 port, u32 width, u32 height, u32 fps)
 {
 	struct pipe *p = priv;
@@ -467,6 +528,8 @@ static int pipe_start(void *priv, u32 port, u32 width, u32 height, u32 fps)
 	bool was_up;
 	int ret;
 
+	if (own)
+		return own_start(p, port, width, height, fps);
 	if (port >= VPE_NPORTS)
 		return -EINVAL;
 	mutex_lock(&p->lock);
@@ -513,7 +576,13 @@ static void pipe_stop(void *priv, u32 port)
 	struct pipe *p = priv;
 
 	mutex_lock(&p->lock);
-	if (port < VPE_NPORTS && p->ports & BIT(port)) {
+	if (own) {
+		if (port == 0 && p->ports & BIT(0)) {
+			osm_vpe_down();
+			p->ports = 0;
+			p->up = false;
+		}
+	} else if (port < VPE_NPORTS && p->ports & BIT(port)) {
 		vpe_port_off(p, port);
 		if (!p->ports)
 			base_down(p);
@@ -568,7 +637,8 @@ static void pipe_first_frame(struct pipe *p)
 		return;
 	mutex_lock(&p->first_lock);
 	if (!p->ctl_ready) {
-		if (isp_bin[0]) {
+		/* vpe=own loaded the bin when the pipeline came up */
+		if (!own && isp_bin[0]) {
 			int r = osm_isp_load_bin(0, isp_bin);
 
 			if (r)
@@ -588,6 +658,17 @@ static int pipe_read_frame(void *priv, u32 port, void *y, u32 ysize, void *uv,
 	int handle = -1, ret, tries;
 	u32 w, h;
 
+	if (own) {
+		if (port != 0)
+			return -EINVAL;
+		ret = osm_vpe_read(y, ysize, uv, uvsize);
+		*ts_ns = 0;
+		if (!ret) {
+			p->frames++;
+			pipe_first_frame(p);
+		}
+		return ret;
+	}
 	info = kzalloc(272, GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
@@ -989,7 +1070,7 @@ out:
 }
 
 static const struct osm_v4l2_backend pipe_be = {
-	.name = "osm_pipe (vendor MI)",
+	.name = "osm_pipe",
 	.priv = &pipe_state,
 	.start = pipe_start,
 	.stop = pipe_stop,
@@ -1001,10 +1082,32 @@ static const struct osm_v4l2_backend pipe_be = {
 
 static struct osm_v4l2_backend be;
 
+/* vpe=vendor: every MI symbol of this file must have been resolved by the module loader */
+static bool mi_present(void)
+{
+	return MI_VIF_SetDevAttr && MI_VIF_EnableDev && MI_VIF_DisableDev && MI_VIF_SetChnPortAttr &&
+	       MI_VIF_EnableChnPort && MI_VIF_DisableChnPort && MI_VPE_CreateChannel &&
+	       MI_VPE_DestroyChannel && MI_VPE_SetChannelParam && MI_VPE_StartChannel &&
+	       MI_VPE_StopChannel && MI_VPE_SetPortMode && MI_VPE_EnablePort && MI_VPE_DisablePort &&
+	       MI_SYS_IMPL_Init && MI_SYS_IMPL_Exit && MI_VIF_IMPL_Init && MI_VIF_IMPL_DeInit &&
+	       MI_VPE_IMPL_Init && MI_VPE_IMPL_DeInit && MI_SYS_IMPL_BindChnPort2 &&
+	       MI_SYS_IMPL_UnBindChnPort && MI_SYS_IMPL_SetChnOutputPortDepth &&
+	       mi_sys_ChnOutputPortGetBufPa && mi_sys_ChnOutputPortPutBuf;
+}
+
 static int __init osm_pipe_init(void)
 {
 	int ret;
 
+	if (!strcmp(vpe_mode, "own")) {
+		own = true;
+	} else if (strcmp(vpe_mode, "vendor")) {
+		pr_err("osm_pipe: vpe=%s: want vendor or own\n", vpe_mode);
+		return -EINVAL;
+	} else if (!mi_present()) {
+		pr_err("osm_pipe: vpe=vendor needs mi_sys, mi_vif and mi_vpe loaded (or load with vpe=own)\n");
+		return -ENODEV;
+	}
 	mutex_init(&pipe_state.lock);
 	mutex_init(&pipe_state.ctl_lock);
 	mutex_init(&pipe_state.first_lock);
@@ -1012,8 +1115,13 @@ static int __init osm_pipe_init(void)
 	be.owner = THIS_MODULE;
 	stat_ae = kmalloc(AE_HW_SIZE, GFP_KERNEL);
 	stat_awb = kmalloc(AWB_HW_SIZE, GFP_KERNEL);
-	if (!stat_ae || !stat_awb)
+	/* vpe=own: the statistics node is not offered (the ISP API path itself does not use MI, but it is untested there) */
+	if (!stat_ae || !stat_awb || own)
 		be.read_stats = NULL;
+	if (own)
+		be.name = "osm_pipe (own VPE, mhal only)";
+	else
+		be.name = "osm_pipe (vendor MI)";
 	ret = osm_v4l2_register(&be);
 	if (ret) {
 		kfree(stat_ae);
@@ -1025,6 +1133,8 @@ static int __init osm_pipe_init(void)
 static void __exit osm_pipe_exit(void)
 {
 	osm_v4l2_unregister(&be);
+	if (own && pipe_state.up)
+		osm_vpe_down();
 	pipe_deinit(&pipe_state);
 	kfree(stat_ae);
 	kfree(stat_awb);

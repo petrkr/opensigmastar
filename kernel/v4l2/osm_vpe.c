@@ -1,0 +1,914 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Own VPE backend of osm_pipe (vpe=own): sensor -> VIF -> ISP + 3A -> SCL port 0
+ * with the mhal entry points only, no mi_sys / mi_vif / mi_vpe / mi_sensor
+ * (docs/MISYS-PLAN.md steps 3 and 4, stage 4a). Port of the hardware-verified
+ * experiment E1 (docs/MISYS-PLAN.md 5.3 and 5.4, patches/osm/9902 + 9903):
+ *
+ *   MHalVpeInit, MHalVpeIspInit                       once per module life
+ *   MHal_SNR_*                                         as osm_pipe base_up
+ *   MHal_VIF_Init, DevSetConfig, DevEnable, ChnSetConfig, ChnEnable
+ *   MHalVpeIspGetIrqNum + request_irq (CheckIrq/ClearIrq)
+ *   MHalVpeCreateIspInstance (osm_isp_alloc_table()), IspGetCaps, IspEnableIrq
+ *   MHalVpeIspRotationConfig, MHal_VIF_InputMask(0,0), MHalVpeIspInputConfig
+ *     (-> MhalCameraOpen: 3A init, IQ file, work queues)
+ *   MHalVpeIspAssignMetadataBuffer, osm_isp_load_bin() (needed for AE to move)
+ *   cmdq1 (MHAL_CMDQ_GetFreeId + GetSysCmdqService), SCL irq,
+ *   MHalVpeCreateSclInstance, SclEnableIrq, SclInputConfig, SclDmaPortConfig,
+ *   SclPortSizeConfig, SclPreCropConfig, per ISP frame end SclProcess +
+ *   SclSetWaitDone + KickOff of cmdq1, a completed frame = SCL irq type 2.
+ *
+ * A ring of NV12 buffers (coherent CMA) is the SCL destination; the newest
+ * completed one is copied to the V4L2 buffer by osm_vpe_read() (zero-copy into
+ * vb2 is stage 4b). Teardown: SCL, then ISP; no IspDeInit/MHalVpeDeInit.
+ *
+ * License note: this file is linked into osm_pipe, which uses proprietary mhal
+ * symbols, so it uses no GPL-only kernel symbols (no alloc_workqueue,
+ * cancel_work_sync, flush_work, dma_alloc_pages, ktime_get): system_wq delayed
+ * work, wait queues, spinlocks, request_irq, dma_alloc_coherent and
+ * ktime_get_raw_ts64 only.
+ */
+#include <linux/atomic.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include "osm_compat.h"
+#include "osm_isp.h"
+#include "osm_isp_alloc.h"
+#include "osm_sstar.h"
+#include "osm_vpe.h"
+
+static uint own_bufs = 5;
+module_param(own_bufs, uint, 0444);
+MODULE_PARM_DESC(own_bufs, "vpe=own: NV12 1080p ring buffers (3..8; 2 in flight + 1 being copied + 1 spare = 4, default 5)");
+static uint own_init = 1;
+module_param(own_init, uint, 0444);
+MODULE_PARM_DESC(own_init, "vpe=own: call MHalVpeInit/MHalVpeIspInit on the first start (0 after an osm_pipe reload in the same boot: CameraInit runs once per mhal life)");
+static uint own_bin_delay_ms = 200;
+module_param(own_bin_delay_ms, uint, 0444);
+MODULE_PARM_DESC(own_bin_delay_ms, "vpe=own: wait between camera open and the tuning bin (as the E1 prototype)");
+static uint own_drain_ms = 1000;
+module_param(own_drain_ms, uint, 0444);
+MODULE_PARM_DESC(own_drain_ms, "vpe=own: STREAMOFF waits this long for the queued SCL frames");
+
+/* counters, reset at every start (read-only module parameters of osm_pipe) */
+static uint cnt_isp_calls, cnt_isp_start, cnt_isp_end, cnt_isp_other;
+static uint cnt_scl_calls, cnt_scl_t1, cnt_scl_t2, cnt_scl_t8, cnt_scl_other, cnt_scl_orphan;
+static uint cnt_submitted, cnt_skipped, cnt_failed, cnt_delivered, cnt_dropped, cnt_timeouts;
+static ulong cnt_copy_us_max, cnt_copy_us_sum;	/* copy of a frame out of the SCL ring into vb2 */
+module_param(cnt_copy_us_max, ulong, 0444);
+MODULE_PARM_DESC(cnt_copy_us_max, "longest copy of one frame out of the (write-combined) ring, us");
+module_param(cnt_copy_us_sum, ulong, 0444);
+MODULE_PARM_DESC(cnt_copy_us_sum, "sum of all copy times, us; average = sum / cnt_delivered");
+module_param(cnt_isp_calls, uint, 0444);
+module_param(cnt_isp_start, uint, 0444);
+MODULE_PARM_DESC(cnt_isp_start, "ISP irq: IspCheckIrq == 4 (frame start [A])");
+module_param(cnt_isp_end, uint, 0444);
+MODULE_PARM_DESC(cnt_isp_end, "ISP irq: IspCheckIrq == 1 (frame end [A])");
+module_param(cnt_isp_other, uint, 0444);
+module_param(cnt_scl_calls, uint, 0444);
+module_param(cnt_scl_t1, uint, 0444);
+MODULE_PARM_DESC(cnt_scl_t1, "SCL irq type 1 (frame start)");
+module_param(cnt_scl_t2, uint, 0444);
+MODULE_PARM_DESC(cnt_scl_t2, "SCL irq type 2 (frame done)");
+module_param(cnt_scl_t8, uint, 0444);
+module_param(cnt_scl_other, uint, 0444);
+module_param(cnt_scl_orphan, uint, 0444);
+MODULE_PARM_DESC(cnt_scl_orphan, "SCL type 2 irqs with no queued frame (must stay 0)");
+module_param(cnt_submitted, uint, 0444);
+MODULE_PARM_DESC(cnt_submitted, "frames programmed into the SCL (SclProcess + SetWaitDone + KickOff)");
+module_param(cnt_skipped, uint, 0444);
+MODULE_PARM_DESC(cnt_skipped, "ISP frame ends without a submit: 2 frames in flight already or no free buffer");
+module_param(cnt_failed, uint, 0444);
+module_param(cnt_delivered, uint, 0444);
+MODULE_PARM_DESC(cnt_delivered, "frames copied out by osm_vpe_read()");
+module_param(cnt_dropped, uint, 0444);
+MODULE_PARM_DESC(cnt_dropped, "completed frames discarded because a newer one was ready");
+module_param(cnt_timeouts, uint, 0444);
+MODULE_PARM_DESC(cnt_timeouts, "osm_vpe_read() calls that found no frame within 200 ms");
+
+/* vendor entry points: mhal (ISP, VIF, SNR, own SCL) and osm_cmdq */
+extern int MHalVpeInit(void *ops);
+extern int MHalVpeIspInit(u32 arg);
+extern int MHalVpeIspGetIrqNum(u32 *irq);
+extern u32 MHalVpeIspCheckIrq(u32 arg);
+extern int MHalVpeIspClearIrq(u32 a, u32 b);
+extern int MHalVpeCreateIspInstance(const void *alloc, const void *cfg, void **inst);
+extern int MHalVpeDestroyIspInstance(void *inst);
+extern int MHalVpeIspGetCaps(void *inst, u32 *caps);
+extern int MHalVpeIspEnableIrq(u32 a, u32 en);
+extern int MHalVpeIspRotationConfig(void *inst, const void *cfg);
+extern int MHalVpeIspInputConfig(void *inst, const void *cfg);
+extern int MHalVpeIspAssignMetadataBuffer(void *inst, void *buf);
+extern int MHalVpeCreateSclInstance(void *alloc, const u32 *cfg, void **ctx);
+extern int MHalVpeDestroySclInstance(void *ctx);
+extern int MHalVpeSclGetIrqNum(u32 *irq, const u32 *h);
+extern int MHalVpeSclEnableIrq(const u32 *h);
+extern int MHalVpeSclCheckIrq(const u32 *h);
+extern int MHalVpeSclClearIrq(long a, long b);
+extern int MHalVpeSclInputConfig(void *ctx, const u32 *cfg);
+extern int MHalVpeSclDmaPortConfig(void *ctx, const u32 *cfg);
+extern int MHalVpeSclPortSizeConfig(void *ctx, const u32 *cfg);
+extern int MHalVpeSclPreCropConfig(void *ctx, const u32 *cfg, u32 size);
+extern int MHalVpeSclProcess(void *ctx, void *q, const u32 *buf, int n);
+extern int MHalVpeSclSetWaitDone(void *ctx, void *q, int flag);
+extern int MHAL_CMDQ_GetFreeId(void);
+extern int MHAL_CMDQ_ReleaseId(int id);
+extern void *MHAL_CMDQ_GetSysCmdqService(int id, const u32 *desc, u32 force_riu);
+extern int MHAL_CMDQ_ReleaseSysCmdqService(int id);
+extern int MHal_SNR_SetPlaneMode(u32 pad, u8 on);
+extern int MHal_SNR_QueryResCount(u32 pad, u32 *count);
+extern int MHal_SNR_GetRes(u32 pad, u8 idx, void *res);
+extern int MHal_SNR_SetRes(u32 pad, u8 idx);
+extern int MHal_SNR_SetFPS(u32 pad, u32 fps);
+extern int MHal_SNR_SetOrien(u32 pad, u8 mirror, u8 flip);
+extern int MHal_SNR_GetInfo(u32 pad, void *info);
+extern int MHal_SNR_GetPlaneInfo(u32 pad, u32 plane, void *info);
+extern int MHal_SNR_SensorEnable(u32 pad);
+extern int MHal_SNR_SensorDisable(u32 pad);
+extern int MHal_VIF_Init(void);
+extern int MHal_VIF_DevSetConfig(u32 dev, const u32 *cfg, void *alloc);
+extern int MHal_VIF_DevEnable(u32 dev);
+extern int MHal_VIF_DevDisable(u32 dev);
+extern int MHal_VIF_ChnSetConfig(u32 chn, const u8 *cfg);
+extern int MHal_VIF_ChnEnable(u32 chn);
+extern int MHal_VIF_ChnDisable(u32 chn);
+extern int MHal_VIF_InputMask(u32 chn, u8 mask);
+
+/* as osm_pipe_main.c base_up */
+#define INTF_MIPI		4
+#define VIF_WORK_RGB_REALTIME	3
+#define PIXFMT_RGB_BAYER	20
+#define BAYER_END		12
+#define MHAL_PIXEL_BAYER_BASE	0x28
+/* the own SCL takes the full 3840x2160 ISP output only (mhal_scl_own.c SCL_IN_W/H) */
+#define SENSOR_W		3840
+#define SENSOR_H		2160
+
+struct snr_res {		/* MHal_SNR_GetRes, 64 bytes */
+	u32 w, h, max_fps, min_fps, x, y;
+	u32 rest[10];
+};
+
+struct snr_pad {		/* MHal_SNR_GetInfo, 80 bytes */
+	u32 intf, rsvd[4], input;
+	u32 rest[14];
+};
+
+struct snr_plane {		/* MHal_SNR_GetPlaneInfo, 72 bytes */
+	u16 x, y, w, h;
+	u32 pixel, prec, rsvd[2];
+	char name[32];
+	u32 rest[4];
+};
+
+/* SCL output: NV12, stride = width, UV plane right behind the Y plane [E0 SclProcess decode] */
+#define SCL_UV_OFF	(OSM_VPE_W * OSM_VPE_H)
+#define SCL_BUF_SIZE	(SCL_UV_OFF + SCL_UV_OFF / 2)	/* 3110400 B */
+#define MAX_BUFS	8
+/* frames programmed ahead: the program of frame N+2 is queued while N runs [E0 (b) item 4] */
+#define INFLIGHT	2
+
+/* cmdq1 service table slots (osm_cmdq_drv.c members[]) */
+#define CQ_WRITE_DUMMY	4
+#define CQ_RESET	13
+#define CQ_KICK		15
+#define CQ_IDLE		17
+
+enum slot_state { S_FREE, S_QUEUED, S_DONE, S_READING };
+
+struct slot {
+	dma_addr_t dma;
+	void *virt;
+	u32 miu;
+	u32 seq;		/* completion order, valid in S_DONE */
+	u8 state;
+};
+
+static void scl_work(struct work_struct *w);
+
+static struct {
+	/* hardware state; the flags say what down() has to undo */
+	bool inited;		/* MHalVpeInit/IspInit done (module life) */
+	bool snr_on, vif_dev, vif_chn, vif_unmasked, isp_irq_on, isp_irq_en, opened;
+	bool up;		/* readers may use the ring (under lock) */
+	void *isp;		/* ISP instance */
+	void *meta;
+	uint isp_irq;
+
+	/* SCL */
+	int cmdq_id;
+	bool id_held, svc, scl_made, scl_irq_on, scl_irq_en, hook, stop;
+	u32 *iface;		/* cmdq1 function table */
+	void *scl;		/* SCL instance */
+	u32 h[5];		/* SCL irq handle: zeroed, byte 16 = enable [MISYS-PLAN 5.4 RE 1] */
+	uint scl_irq;
+	u32 entries[3 * 0x70 / 4];	/* SclProcess argument: 0x70 B per port [E0] */
+
+	/* ring: slot states, completion FIFO of the programmed frames */
+	spinlock_t lock;	/* slots, fifo, nq, ndone, seq (taken in the SCL hardirq) */
+	struct slot slot[MAX_BUFS];
+	uint nbuf, next, fifo[MAX_BUFS], fhead, nq, ndone, seq;
+	wait_queue_head_t wq;
+	struct mutex sub_lock;	/* submit, down, report */
+	struct mutex rd_lock;	/* one reader at a time, excluded from down() */
+	struct delayed_work work;	/* delay 0 on the system wq; alloc_workqueue is GPL-only */
+	atomic_t pending;	/* ISP frame ends the work did not handle yet */
+} o = {
+	.cmdq_id = -1,
+	.work = __DELAYED_WORK_INITIALIZER(o.work, scl_work, 0),
+	.lock = __SPIN_LOCK_UNLOCKED(o.lock),
+	.wq = __WAIT_QUEUE_HEAD_INITIALIZER(o.wq),
+	.sub_lock = __MUTEX_INITIALIZER(o.sub_lock),
+	.rd_lock = __MUTEX_INITIALIZER(o.rd_lock),
+};
+
+#define VND(ret, call) do {			\
+	struct osm_entry _e;			\
+	osm_enter(&_e);				\
+	ret = (call);				\
+	osm_leave(&_e);				\
+} while (0)
+
+/* MHalVpe* calls return 1 on success [V E0], MHal_SNR_* / MHal_VIF_* 0 */
+static int chk(const char *what, int ret, int ok)
+{
+	if (ret != ok) {
+		pr_err("osm_pipe: own VPE: %s failed: %d\n", what, ret);
+		return -EIO;
+	}
+	return 0;
+}
+
+#define STEP_V(what, call) do {			\
+	int _r;					\
+	VND(_r, call);				\
+	ret = chk(what, _r, 1);			\
+	if (ret)				\
+		goto fail;			\
+} while (0)
+
+#define STEP_0(what, call) do {			\
+	int _r;					\
+	VND(_r, call);				\
+	ret = chk(what, _r, 0);			\
+	if (ret)				\
+		goto fail;			\
+} while (0)
+
+static long cq_call(int slot, long a)
+{
+	return ((long (*)(void *, long))o.iface[slot])(o.iface, a);
+}
+
+/* ISP interrupt: as mi_vpe's handler (CheckIrq, ClearIrq on a nonzero result) [E0 (b), E1] */
+static irqreturn_t isp_isr(int irq, void *dev)
+{
+	struct osm_entry e;
+	u32 r;
+
+	osm_enter(&e);
+	r = MHalVpeIspCheckIrq(1);
+	if (r)
+		MHalVpeIspClearIrq(1, 0);
+	osm_leave(&e);
+
+	cnt_isp_calls++;
+	if (r == 4) {
+		cnt_isp_start++;
+	} else if (r == 1) {
+		cnt_isp_end++;
+		/* per frame after the end burst [E0 (b) item 3] */
+		if (READ_ONCE(o.hook)) {
+			atomic_inc(&o.pending);
+			schedule_delayed_work(&o.work, 0);
+		}
+	} else if (r) {
+		cnt_isp_other++;
+	}
+	return IRQ_HANDLED;
+}
+
+/*
+ * SCL interrupt: mi_vpe's MainSclIsr reduced to CheckIrq/ClearIrq. Return bits:
+ * 1 = frame start, 2 = frame done, 8 [mhal_scl_own.c, E0 (b)]. A done irq completes
+ * the oldest programmed frame (one program per frame, executed in order [A]).
+ */
+static irqreturn_t scl_isr(int irq, void *dev)
+{
+	struct osm_entry e;
+	int r;
+
+	osm_enter(&e);
+	r = MHalVpeSclCheckIrq(o.h);
+	if (r)
+		MHalVpeSclClearIrq(0xa0, 1);	/* E0 (b) item 1 */
+	osm_leave(&e);
+
+	cnt_scl_calls++;
+	if (r & 1)
+		cnt_scl_t1++;
+	if (r & 8)
+		cnt_scl_t8++;
+	if (r & ~0xb)
+		cnt_scl_other++;
+	if (r & 2) {
+		cnt_scl_t2++;
+		spin_lock(&o.lock);
+		if (o.nq) {
+			struct slot *s = &o.slot[o.fifo[o.fhead]];
+
+			o.fhead = (o.fhead + 1) % MAX_BUFS;
+			o.nq--;
+			s->state = S_DONE;
+			s->seq = ++o.seq;
+			o.ndone++;
+			spin_unlock(&o.lock);
+			wake_up(&o.wq);
+		} else {
+			cnt_scl_orphan++;
+			spin_unlock(&o.lock);
+		}
+	}
+	return IRQ_HANDLED;
+}
+
+/*
+ * SclProcess + SetWaitDone for one free ring buffer, then KickOff (nobody else
+ * kicks cmdq1: MISYS-PLAN 5.4 RE 3). Skipped while INFLIGHT frames are queued or no
+ * buffer is free. May sleep (cmdq ring wait): task context only.
+ */
+static int scl_submit(void)
+{
+	u32 *en = o.entries;
+	struct slot *s = NULL;
+	unsigned long fl;
+	uint i, n;
+	int r, ret = 0;
+
+	mutex_lock(&o.sub_lock);
+	if (o.stop)
+		goto out;
+	spin_lock_irqsave(&o.lock, fl);
+	if (o.nq < INFLIGHT) {
+		for (i = 0; i < o.nbuf; i++) {
+			n = (o.next + i) % o.nbuf;
+			if (o.slot[n].state == S_FREE) {
+				s = &o.slot[n];
+				o.next = (n + 1) % o.nbuf;
+				s->state = S_QUEUED;
+				o.fifo[(o.fhead + o.nq) % MAX_BUFS] = n;
+				o.nq++;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&o.lock, fl);
+	if (!s) {
+		cnt_skipped++;
+		goto out;
+	}
+	memset(en, 0, sizeof(o.entries));
+	/* entry layout: MISYS-PLAN 5.4 step 6 (E0 SclProcess decode) */
+	*(u64 *)&en[0x00 / 4] = s->miu;
+	*(u64 *)&en[0x08 / 4] = (u64)s->miu + SCL_UV_OFF;
+	en[0x18 / 4] = OSM_VPE_W;			/* strides */
+	en[0x1c / 4] = OSM_VPE_W;
+	*(u64 *)&en[0x30 / 4] = (u64)s->miu + SCL_UV_OFF - 1;	/* last bytes */
+	*(u64 *)&en[0x38 / 4] = (u64)s->miu + SCL_BUF_SIZE - 1;
+	*(u64 *)&en[0x48 / 4] = s->miu;
+	*(u64 *)&en[0x50 / 4] = (u64)s->miu + SCL_UV_OFF;
+	en[0x60 / 4] = (u32)(s - o.slot) << 16 | OSM_VPE_H;
+	en[0x68 / 4] = 1;				/* port enable */
+	VND(r, MHalVpeSclProcess(o.scl, o.iface, en, 1));
+	if (r != 1) {
+		pr_err("osm_pipe: own VPE: SclProcess failed: %d\n", r);
+		goto bad;
+	}
+	VND(r, MHalVpeSclSetWaitDone(o.scl, o.iface, 1));
+	if (r != 1) {
+		pr_err("osm_pipe: own VPE: SclSetWaitDone failed: %d\n", r);
+		goto bad;
+	}
+	r = cq_call(CQ_KICK, 0);
+	if (r < 0) {
+		pr_err("osm_pipe: own VPE: cmdq1 KickOff failed: %d\n", r);
+		goto bad;
+	}
+	cnt_submitted++;
+	goto out;
+bad:
+	cnt_failed++;
+	ret = -EIO;
+out:
+	mutex_unlock(&o.sub_lock);
+	return ret;
+}
+
+static void scl_work(struct work_struct *w)
+{
+	while (atomic_dec_if_positive(&o.pending) >= 0)
+		scl_submit();
+}
+
+/* teardown, also the error path of scl_up(); no-op for what was never set up */
+static void scl_down(void)
+{
+	unsigned long end, fl;
+	uint i;
+	int r;
+
+	/* stop the producer: no new work from the ISP ISR, finish what is queued */
+	WRITE_ONCE(o.hook, false);
+	if (o.isp_irq_on)
+		synchronize_irq(o.isp_irq);
+	cancel_delayed_work_sync(&o.work);
+	mutex_lock(&o.sub_lock);
+	o.stop = true;
+
+	/* wait (bounded) until the programmed frames completed and the engine is idle */
+	if (o.svc && o.scl) {
+		u8 idle = 0;
+
+		end = jiffies + msecs_to_jiffies(own_drain_ms);
+		while (time_before(jiffies, end)) {
+			idle = 0;
+			((long (*)(void *, u8 *))o.iface[CQ_IDLE])(o.iface, &idle);
+			if (idle && !READ_ONCE(o.nq))
+				break;
+			msleep(10);
+		}
+		pr_info("osm_pipe: own VPE: scl drain: submitted %u done %u queued %u idle %u\n",
+			cnt_submitted, cnt_scl_t2, o.nq, idle);
+		if (!idle || o.nq) {
+			pr_warn("osm_pipe: own VPE: scl drain timed out, ResetEngine on cmdq1\n");
+			cq_call(CQ_RESET, 0);
+			msleep(100);	/* a DMA already running writes into the buffers for at most a frame */
+		}
+	}
+	mutex_unlock(&o.sub_lock);
+	if (o.scl_made) {
+		VND(r, MHalVpeDestroySclInstance(o.scl));	/* masks the SCL IRQs [mhal_scl_own.c] */
+		pr_debug("osm_pipe: own VPE: DestroySclInstance %d\n", r);
+		o.scl_made = false;
+		o.scl = NULL;
+	}
+	if (o.scl_irq_en) {
+		((u8 *)o.h)[16] = 0;	/* as DestroySclInst at refcount 0 [MISYS-PLAN 5.4 RE 5] */
+		VND(r, MHalVpeSclEnableIrq(o.h));
+		pr_debug("osm_pipe: own VPE: SclEnableIrq(off) %d\n", r);
+		o.scl_irq_en = false;
+	}
+	if (o.scl_irq_on) {
+		free_irq(o.scl_irq, &o.h);
+		o.scl_irq_on = false;
+	}
+	/* readers are out (osm_vpe_down took rd_lock, up is false); the device is quiet */
+	spin_lock_irqsave(&o.lock, fl);
+	o.nq = o.ndone = o.fhead = 0;
+	spin_unlock_irqrestore(&o.lock, fl);
+	for (i = 0; i < o.nbuf; i++) {
+		if (o.slot[i].virt)
+			dma_free_coherent(osm_msys_device(), SCL_BUF_SIZE, o.slot[i].virt, o.slot[i].dma);
+		o.slot[i].virt = NULL;
+		o.slot[i].state = S_FREE;
+	}
+	o.nbuf = 0;
+	if (o.svc) {
+		r = MHAL_CMDQ_ReleaseSysCmdqService(o.cmdq_id);
+		pr_debug("osm_pipe: own VPE: ReleaseSysCmdqService(%d) %d\n", o.cmdq_id, r);
+		o.svc = false;
+		o.iface = NULL;
+	}
+	if (o.id_held) {
+		MHAL_CMDQ_ReleaseId(o.cmdq_id);
+		o.id_held = false;
+		o.cmdq_id = -1;
+	}
+}
+
+/* the ISP runs: cmdq1, SCL irq and instance, port 0, ring buffers, two frames primed [E0 (b) item 4] */
+static int scl_up(void)
+{
+	/* cfg of CreateSclInstance as traced: {0, h<<16|w of the sensor, BayerID 3, 0, 0x107} [E0 #6] */
+	u32 ccfg[8] = { 0, SENSOR_H << 16 | SENSOR_W, 3, 0, 0x107 };
+	u32 icfg[16] = {};			/* SclInputConfig: ignored by own code [E0 #15] */
+	u32 dcfg[2] = { 0, 0xb };		/* port 0, NV12 [E0 #16] */
+	u32 scfg[2] = { 0, OSM_VPE_H << 16 | OSM_VPE_W };	/* [E0 #17] */
+	u8 pcfg[0x20] = {};			/* PreCrop [E0 #18] */
+	u32 desc[2] = { 200000, 4 };		/* ring 200000 B, u16 align 4 at +4 [MISYS-PLAN 5.4 RE 2] */
+	uint i;
+	int ret;
+
+	if (own_bufs < 3 || own_bufs > MAX_BUFS) {
+		pr_err("osm_pipe: own_bufs must be 3..%d\n", MAX_BUFS);
+		return -EINVAL;
+	}
+	atomic_set(&o.pending, 0);
+	o.stop = false;
+	o.nq = o.ndone = o.fhead = o.next = o.seq = 0;
+
+	/* 1. cmdq1 as mi_sys MI_SYS_IMPL_GetCMDQ: GetFreeId, desc {200000, 4}, force_riu 0, then
+	 * WriteDummyReg(0) + KickOff (fence init) [MISYS-PLAN 5.4 RE 2] */
+	o.cmdq_id = MHAL_CMDQ_GetFreeId();
+	if (o.cmdq_id < 0) {
+		pr_err("osm_pipe: own VPE: cmdq GetFreeId failed %d\n", o.cmdq_id);
+		o.cmdq_id = -1;
+		return -EBUSY;
+	}
+	o.id_held = true;
+	o.iface = MHAL_CMDQ_GetSysCmdqService(o.cmdq_id, desc, 0);
+	if (!o.iface) {
+		pr_err("osm_pipe: own VPE: cmdq GetSysCmdqService(%d) failed\n", o.cmdq_id);
+		ret = -EIO;
+		goto fail;
+	}
+	o.svc = true;
+	if (cq_call(CQ_WRITE_DUMMY, 0) < 0 || cq_call(CQ_KICK, 0) < 0) {
+		pr_err("osm_pipe: own VPE: cmdq1 fence init failed\n");
+		ret = -EIO;
+		goto fail;
+	}
+
+	/* 2. SCL IRQ handle: zeroed, byte 16 = enable [RE 1]; irq number from SclGetIrqNum */
+	memset(o.h, 0, sizeof(o.h));
+	STEP_V("SclGetIrqNum", MHalVpeSclGetIrqNum(&o.scl_irq, o.h));
+	ret = request_irq(o.scl_irq, scl_isr, IRQF_SHARED, "osm_pipe scl", &o.h);
+	if (ret) {
+		pr_err("osm_pipe: own VPE: request_irq(scl %u) failed %d\n", o.scl_irq, ret);
+		goto fail;
+	}
+	o.scl_irq_on = true;
+
+	/* 3. instance (alloc NULL: ignored by own code [5.4 step 3]), irq enable */
+	STEP_V("CreateSclInstance", MHalVpeCreateSclInstance(NULL, ccfg, &o.scl));
+	o.scl_made = true;
+	((u8 *)o.h)[16] = 1;
+	STEP_V("SclEnableIrq", MHalVpeSclEnableIrq(o.h));
+	o.scl_irq_en = true;
+
+	/* 4. port setup [E0 #15-#18] */
+	STEP_V("SclInputConfig", MHalVpeSclInputConfig(o.scl, icfg));
+	STEP_V("SclDmaPortConfig", MHalVpeSclDmaPortConfig(o.scl, dcfg));
+	STEP_V("SclPortSizeConfig", MHalVpeSclPortSizeConfig(o.scl, scfg));
+	pcfg[4] = 1;				/* enable */
+	*(u16 *)&pcfg[6] = 0;			/* x */
+	*(u16 *)&pcfg[8] = 0;			/* y */
+	*(u16 *)&pcfg[0xa] = SENSOR_W;		/* w */
+	*(u16 *)&pcfg[0xc] = SENSOR_H;		/* h */
+	*(u32 *)&pcfg[0x14] = scfg[1];		/* output size of the port */
+	STEP_V("SclPreCropConfig", MHalVpeSclPreCropConfig(o.scl, (u32 *)pcfg, SENSOR_H << 16 | SENSOR_W));
+
+	/* 5. ring: coherent CMA (write-combined), MIU address as osm_e1 / isp_alloc.c */
+	for (i = 0; i < own_bufs; i++) {
+		struct slot *s = &o.slot[i];
+
+		s->virt = dma_alloc_coherent(osm_msys_device(), SCL_BUF_SIZE, &s->dma, GFP_KERNEL);
+		if (!s->virt) {
+			pr_err("osm_pipe: own VPE: frame buffer %u (%u B) alloc failed\n", i, SCL_BUF_SIZE);
+			o.nbuf = i;
+			ret = -ENOMEM;
+			goto fail;
+		}
+		s->miu = (u32)Chip_Phys_to_MIU(s->dma);
+		s->state = S_FREE;
+	}
+	o.nbuf = own_bufs;
+
+	/* 6. prime: two sets before the first end burst [E0 (b) item 4], then one per ISP frame end */
+	for (i = 0; i < INFLIGHT; i++) {
+		ret = scl_submit();
+		if (ret)
+			goto fail;
+	}
+	WRITE_ONCE(o.hook, true);
+	return 0;
+fail:
+	scl_down();
+	return ret < 0 ? ret : -EIO;
+}
+
+/* ---- ISP + sensor + VIF ---- */
+
+static u32 snr_pad_id;
+
+static void isp_down(void)
+{
+	int r;
+
+	if (o.vif_unmasked) {
+		VND(r, MHal_VIF_InputMask(0, 1));
+		o.vif_unmasked = false;
+	}
+	if (o.isp) {
+		/* reaches MhalCameraClose [V disasm 0x3392c]; also after a failed open (E1 destroy_failed=1) */
+		VND(r, MHalVpeDestroyIspInstance(o.isp));
+		pr_debug("osm_pipe: own VPE: DestroyIspInstance %d\n", r);
+	}
+	o.isp = NULL;
+	o.opened = false;
+	if (o.isp_irq_en) {
+		VND(r, MHalVpeIspEnableIrq(1, 0));
+		o.isp_irq_en = false;
+	}
+	if (o.isp_irq_on) {
+		free_irq(o.isp_irq, &o);
+		o.isp_irq_on = false;
+	}
+	if (o.snr_on) {
+		VND(r, MHal_SNR_SensorDisable(snr_pad_id));
+		o.snr_on = false;
+	}
+	if (o.vif_chn) {
+		VND(r, MHal_VIF_ChnDisable(0));
+		o.vif_chn = false;
+	}
+	if (o.vif_dev) {
+		VND(r, MHal_VIF_DevDisable(0));
+		o.vif_dev = false;
+	}
+	if (o.meta) {
+		free_pages((unsigned long)o.meta, 1);
+		o.meta = NULL;
+	}
+}
+
+int osm_vpe_up(u32 snr, const char *isp_bin, u32 fps)
+{
+	struct {
+		struct snr_pad pad;
+		struct snr_plane plane;
+		struct snr_res res;
+		u32 vif_dev[13];
+		u8 vif_chn[0x40];
+		u32 isp_cfg[12];
+		u32 inst_cfg[5];
+		u32 rot[4];
+	} *sc;
+	u32 count = 0, i, pixfmt, caps = 0, off, bayer;
+	int idx = -1, ret, r;
+	unsigned long fl;
+
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	if (!sc)
+		return -ENOMEM;
+	snr_pad_id = snr;
+	cnt_isp_calls = cnt_isp_start = cnt_isp_end = cnt_isp_other = 0;
+	cnt_scl_calls = cnt_scl_t1 = cnt_scl_t2 = cnt_scl_t8 = cnt_scl_other = cnt_scl_orphan = 0;
+	cnt_submitted = cnt_skipped = cnt_failed = cnt_delivered = cnt_dropped = cnt_timeouts = 0;
+	cnt_copy_us_max = cnt_copy_us_sum = 0;
+
+	if (!o.inited && own_init) {
+		STEP_V("MHalVpeInit", MHalVpeInit(NULL));	/* args ignored [V disasm] */
+		STEP_V("MHalVpeIspInit", MHalVpeIspInit(1));
+	}
+	o.inited = true;
+
+	/* sensor: osm_pipe base_up (E0 #5). The own SCL takes 3840x2160 only, so that mode is picked */
+	STEP_0("SNR SetPlaneMode", MHal_SNR_SetPlaneMode(snr, 0));
+	STEP_0("SNR QueryResCount", MHal_SNR_QueryResCount(snr, &count));
+	for (i = 0; i < count; i++) {
+		STEP_0("SNR GetRes", MHal_SNR_GetRes(snr, i, &sc->res));
+		if (sc->res.w >= SENSOR_W && sc->res.h >= SENSOR_H && sc->res.max_fps >= fps) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0) {
+		pr_err("osm_pipe: own VPE: no sensor mode for %ux%u@%u\n", SENSOR_W, SENSOR_H, fps);
+		ret = -EINVAL;
+		goto fail;
+	}
+	STEP_0("SNR SetRes", MHal_SNR_SetRes(snr, idx));
+	STEP_0("SNR SetFPS", MHal_SNR_SetFPS(snr, fps));
+	STEP_0("SNR SetOrien", MHal_SNR_SetOrien(snr, 0, 0));
+	STEP_0("SNR GetInfo", MHal_SNR_GetInfo(snr, &sc->pad));
+	STEP_0("SNR GetPlaneInfo", MHal_SNR_GetPlaneInfo(snr, 0, &sc->plane));
+	if (sc->plane.w != SENSOR_W || sc->plane.h != SENSOR_H) {
+		pr_err("osm_pipe: own VPE: sensor plane %ux%u, the own SCL needs %ux%u\n",
+		       sc->plane.w, sc->plane.h, SENSOR_W, SENSOR_H);
+		ret = -EINVAL;
+		goto fail;
+	}
+	STEP_0("SNR SensorEnable", MHal_SNR_SensorEnable(snr));
+	o.snr_on = true;
+
+	off = sc->plane.pixel - MHAL_PIXEL_BAYER_BASE;
+	bayer = off < BAYER_END ? off : BAYER_END;
+	pixfmt = PIXFMT_RGB_BAYER + sc->plane.prec * BAYER_END + bayer;
+	pr_info("osm_pipe: own VPE: sensor %.32s %ux%u bayer %u prec %u\n", sc->plane.name,
+		sc->plane.w, sc->plane.h, bayer, sc->plane.prec);
+
+	/*
+	 * VIF as mi_vif does for SetDevAttr/EnableDev/SetChnPortAttr/EnableChnPort (mhal_vif_own.c):
+	 * DevSetConfig words 0..2 = intf, work, hdr; ChnSetConfig x, y, w, h (u16) @0, pixel
+	 * format @0x10, bit depth @0x14.
+	 */
+	STEP_0("VIF Init", MHal_VIF_Init());
+	sc->vif_dev[0] = INTF_MIPI;
+	sc->vif_dev[1] = VIF_WORK_RGB_REALTIME;
+	sc->vif_dev[2] = 0;
+	STEP_0("VIF DevSetConfig", MHal_VIF_DevSetConfig(0, sc->vif_dev, NULL));
+	STEP_0("VIF DevEnable", MHal_VIF_DevEnable(0));
+	o.vif_dev = true;
+	*(u16 *)&sc->vif_chn[0] = sc->plane.x;
+	*(u16 *)&sc->vif_chn[2] = sc->plane.y;
+	*(u16 *)&sc->vif_chn[4] = sc->plane.w;
+	*(u16 *)&sc->vif_chn[6] = sc->plane.h;
+	*(u32 *)&sc->vif_chn[0x10] = pixfmt;
+	*(u32 *)&sc->vif_chn[0x14] = sc->plane.prec;
+	STEP_0("VIF ChnSetConfig", MHal_VIF_ChnSetConfig(0, sc->vif_chn));
+	STEP_0("VIF ChnEnable", MHal_VIF_ChnEnable(0));	/* input still masked by MHal_VIF_Init */
+	o.vif_chn = true;
+
+	/* ISP IRQ live before the first IspInputConfig: ISP IRQs fire inside MhalCameraOpen [V E0 #14] */
+	STEP_V("IspGetIrqNum", MHalVpeIspGetIrqNum(&o.isp_irq));
+	ret = request_irq(o.isp_irq, isp_isr, IRQF_SHARED, "osm_pipe isp", &o);
+	if (ret) {
+		pr_err("osm_pipe: own VPE: request_irq(%u) failed %d\n", o.isp_irq, ret);
+		goto fail;
+	}
+	o.isp_irq_on = true;
+
+	/* E0 #8..#10 */
+	sc->inst_cfg[0] = 0;	/* channel */
+	sc->inst_cfg[1] = 1;
+	STEP_V("CreateIspInstance", MHalVpeCreateIspInstance(osm_isp_alloc_table(), sc->inst_cfg, &o.isp));
+	VND(r, MHalVpeIspGetCaps(o.isp, &caps));	/* optional, writes 0x1b00 */
+	STEP_V("IspEnableIrq(1,1)", MHalVpeIspEnableIrq(1, 1));
+	o.isp_irq_en = true;
+
+	/*
+	 * E0 #11/#12: rotation 0, then the input config. cfg word map: MISYS-PLAN 5.1 (disasm of
+	 * MHalVpeIspInputConfig 0x34334 and mi_vpe 0xd512..0xd558); w0..w9 verified on HW.
+	 */
+	sc->rot[0] = 0;
+	STEP_V("IspRotationConfig", MHalVpeIspRotationConfig(o.isp, sc->rot));
+	sc->isp_cfg[0] = 0;			/* intype, not read by mhal */
+	sc->isp_cfg[1] = sc->plane.pixel;	/* ePixFmt -> inst+0x14 (0x2b) */
+	sc->isp_cfg[2] = sc->plane.prec;	/* dataPre -> inst+0x18 (1) */
+	sc->isp_cfg[3] = 0;			/* not read */
+	sc->isp_cfg[4] = sc->plane.w;		/* inst+0x08 */
+	sc->isp_cfg[5] = sc->plane.h;		/* inst+0x0c */
+	sc->isp_cfg[6] = 3;			/* eInput -> inst+0x10; 0 = error; 3 = realtime */
+	sc->isp_cfg[7] = 0;			/* eHDRMode (none) */
+	sc->isp_cfg[8] = 1;			/* 3DNR -> inst+0x38 */
+	sc->isp_cfg[9] = 0;			/* FBC off */
+	sc->isp_cfg[10] = 0;			/* inst+0x9c, non-HDR [A, mi_vpe disasm d34a/d49a] */
+	sc->isp_cfg[11] = 0xff;			/* inst+0xa0 = (v == 1), non-HDR [A] */
+	VND(r, MHal_VIF_InputMask(0, 0));	/* unmask before IspInputConfig (E1 unmask=1, verified) */
+	o.vif_unmasked = true;
+	VND(r, MHalVpeIspInputConfig(o.isp, sc->isp_cfg));
+	ret = chk("IspInputConfig (MhalCameraOpen)", r, 1);
+	if (ret)
+		goto fail;
+	o.opened = true;
+
+	/* >= 0x1b00 B (IspGetCaps), page aligned kernel buffer like mi_vpe's; once, as E1 */
+	o.meta = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1);
+	if (!o.meta) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	VND(r, MHalVpeIspAssignMetadataBuffer(o.isp, o.meta));
+	if (isp_bin && isp_bin[0]) {
+		/* AE does not move without the bin, and it must come after the camera opened [E1 5.3] */
+		msleep(own_bin_delay_ms);
+		r = osm_isp_load_bin(0, isp_bin);
+		if (r)
+			pr_warn("osm_pipe: ISP bin %s: %d\n", isp_bin, r);
+	}
+
+	ret = scl_up();
+	if (ret)
+		goto fail;
+	spin_lock_irqsave(&o.lock, fl);
+	o.up = true;
+	spin_unlock_irqrestore(&o.lock, fl);
+	kfree(sc);
+	return 0;
+fail:
+	isp_down();
+	kfree(sc);
+	return ret < 0 ? ret : -EIO;
+}
+
+void osm_vpe_down(void)
+{
+	unsigned long fl;
+
+	spin_lock_irqsave(&o.lock, fl);
+	o.up = false;
+	spin_unlock_irqrestore(&o.lock, fl);
+	wake_up(&o.wq);
+	mutex_lock(&o.rd_lock);		/* a reader is out of the ring */
+	scl_down();
+	isp_down();
+	mutex_unlock(&o.rd_lock);
+	pr_info("osm_pipe: own VPE: down: isp start %u end %u | scl t1 %u t2 %u | submitted %u skipped %u failed %u delivered %u dropped %u | copy us max %lu avg %lu\n",
+		cnt_isp_start, cnt_isp_end, cnt_scl_t1, cnt_scl_t2, cnt_submitted, cnt_skipped,
+		cnt_failed, cnt_delivered, cnt_dropped, cnt_copy_us_max,
+		cnt_delivered ? cnt_copy_us_sum / cnt_delivered : 0);
+}
+
+static bool frame_ready(void)
+{
+	return READ_ONCE(o.ndone) || !READ_ONCE(o.up);
+}
+
+int osm_vpe_read(void *y, u32 ysize, void *uv, u32 uvsize)
+{
+	struct slot *s = NULL;
+	struct timespec64 t0, t1;
+	unsigned long fl, us;
+	uint i;
+	int ret = 0;
+
+	if (ysize < SCL_UV_OFF || uvsize < SCL_UV_OFF / 2)
+		return -EINVAL;
+	mutex_lock(&o.rd_lock);
+	wait_event_timeout(o.wq, frame_ready(), msecs_to_jiffies(200));
+	spin_lock_irqsave(&o.lock, fl);
+	if (!o.up) {
+		ret = -ENODEV;
+	} else if (!o.ndone) {
+		cnt_timeouts++;
+		ret = -EAGAIN;
+	} else {
+		/* the newest completed frame; older ones are dropped */
+		for (i = 0; i < o.nbuf; i++) {
+			struct slot *c = &o.slot[i];
+
+			if (c->state != S_DONE)
+				continue;
+			if (s) {
+				if ((int)(c->seq - s->seq) > 0) {
+					s->state = S_FREE;
+					s = c;
+				} else {
+					c->state = S_FREE;
+				}
+				cnt_dropped++;
+			} else {
+				s = c;
+			}
+		}
+		o.ndone = 0;
+		s->state = S_READING;
+	}
+	spin_unlock_irqrestore(&o.lock, fl);
+	if (ret)
+		goto out;
+	/* coherent memory: no cache maintenance; time the copy out of it */
+	ktime_get_raw_ts64(&t0);
+	memcpy(y, s->virt, SCL_UV_OFF);
+	memcpy(uv, s->virt + SCL_UV_OFF, SCL_UV_OFF / 2);
+	ktime_get_raw_ts64(&t1);
+	us = (t1.tv_sec - t0.tv_sec) * USEC_PER_SEC + (t1.tv_nsec - t0.tv_nsec) / NSEC_PER_USEC;
+	if (us > cnt_copy_us_max)
+		cnt_copy_us_max = us;
+	cnt_copy_us_sum += us;
+	cnt_delivered++;
+	spin_lock_irqsave(&o.lock, fl);
+	s->state = S_FREE;
+	spin_unlock_irqrestore(&o.lock, fl);
+out:
+	mutex_unlock(&o.rd_lock);
+	return ret;
+}
+
+/* write 1: one log line with the counters and the ring state */
+static int report_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long fl;
+	uint nq, nd, st[MAX_BUFS] = {}, i;
+	char b[MAX_BUFS + 1];
+
+	spin_lock_irqsave(&o.lock, fl);
+	nq = o.nq;
+	nd = o.ndone;
+	for (i = 0; i < o.nbuf; i++)
+		st[i] = o.slot[i].state;
+	spin_unlock_irqrestore(&o.lock, fl);
+	for (i = 0; i < MAX_BUFS; i++)
+		b[i] = i < o.nbuf ? "FQDR"[st[i]] : '-';
+	b[MAX_BUFS] = 0;
+	pr_info("osm_pipe: own VPE: isp irq calls %u start %u end %u other %u | scl irq calls %u t1 %u t2 %u t8 %u other %u orphan %u | submitted %u skipped %u failed %u | delivered %u dropped %u timeouts %u | copy us max %lu avg %lu | queued %u done %u ring %s\n",
+		cnt_isp_calls, cnt_isp_start, cnt_isp_end, cnt_isp_other, cnt_scl_calls, cnt_scl_t1,
+		cnt_scl_t2, cnt_scl_t8, cnt_scl_other, cnt_scl_orphan, cnt_submitted, cnt_skipped,
+		cnt_failed, cnt_delivered, cnt_dropped, cnt_timeouts, cnt_copy_us_max,
+		cnt_delivered ? cnt_copy_us_sum / cnt_delivered : 0, nq, nd, b);
+	return 0;
+}
+
+static const struct kernel_param_ops report_ops = { .set = report_set };
+module_param_cb(report, &report_ops, NULL, 0200);
+MODULE_PARM_DESC(report, "vpe=own: write 1 to log the counters and the ring state (F free, Q programmed, D done, R being copied)");

@@ -2,6 +2,7 @@
 /* SigmaStar vendor support code ported from the BSP */
 #include <linux/module.h>
 #include "osm_riu.h"
+#include "osm_isp_alloc.h"
 #include "osm_sstar.h"
 
 void __iomem *osm_riu;
@@ -45,6 +46,7 @@ module_init(osm_sstar_init);
 static void __exit osm_sstar_exit(void)
 {
 	osm_cam_sysfs_exit();
+	osm_isp_alloc_exit();
 	osm_board_exit();
 	osm_cam_clk_exit();
 	osm_msys_dma_exit();

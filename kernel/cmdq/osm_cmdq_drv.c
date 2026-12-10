@@ -25,7 +25,8 @@
  * Ring: start/end/write pointers in 16 byte units of the MIU bus address,
  * the engine consumes the commands between its read pointer and the write
  * pointer each time the kick strobe is set. The ring memory is carved from
- * the pool the mi_sys module hands over with MHAL_CMDQ_InitCmdqMmapInfo().
+ * the pool allocated here with own_pool=<KB>, or else the one the mi_sys
+ * module hands over with MHAL_CMDQ_InitCmdqMmapInfo().
  */
 #include <linux/atomic.h>
 #include <linux/clk.h>
@@ -35,6 +36,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/dma-mapping.h>
 #include <linux/platform_device.h>
 #include <linux/ktime.h>
 #include <linux/slab.h>
@@ -118,6 +120,9 @@ static struct {
 	u32 bus;
 	void *virt;
 	u32 size;
+	bool own;		/* allocated here, not handed over by mi_sys */
+	struct device *dev;	/* own: device the memory belongs to */
+	dma_addr_t dma;		/* own: DMA handle (MIU address) */
 } pool;
 static DEFINE_MUTEX(glock);
 static u32 id_used;
@@ -125,6 +130,9 @@ static uint tout_lo = 0;
 static uint tout_hi = 0xff07;
 module_param(tout_lo, uint, 0444);
 module_param(tout_hi, uint, 0444);
+static uint own_pool;
+module_param(own_pool, uint, 0444);
+MODULE_PARM_DESC(own_pool, "allocate the ring pool here (KB) instead of taking it from mi_sys, 0 = mi_sys");
 static int ntrace = 3;
 module_param(ntrace, int, 0644);
 MODULE_PARM_DESC(ntrace, "log the arguments of the first N calls of every interface member");
@@ -878,7 +886,9 @@ int MHAL_CMDQ_InitCmdqMmapInfo(const u32 *info)
 {
 	atomic_inc(&api_cnt[4]);
 	mutex_lock(&glock);
-	if (!pool.valid) {
+	if (pool.own) {
+		pr_info("osm_cmdq: mi_sys ring pool ignored, own pool in use\n");
+	} else if (!pool.valid) {
 		pool.bus = info[1];
 		pool.virt = (void *)info[2];
 		pool.size = info[3];
@@ -900,7 +910,7 @@ int MHAL_CMDQ_DeinitCmdqMmapInfo(void)
 	for (k = 0; k < NENG; k++)
 		if (engs[k].used)
 			ret = -1;
-	if (!ret)
+	if (!ret && !pool.own)
 		pool.valid = false;
 	mutex_unlock(&glock);
 	return ret;
@@ -1107,6 +1117,28 @@ static int cmdq_probe(struct platform_device *pdev)
 	ret = devm_request_irq(dev, e->irq, cmdq_irq, IRQF_SHARED, dev_name(dev), e);
 	if (ret)
 		return ret;
+	if (own_pool) {
+		mutex_lock(&glock);
+		if (!pool.valid) {
+			size_t sz = PAGE_ALIGN((size_t)own_pool << 10);
+
+			dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+			pool.virt = dma_alloc_coherent(dev, sz, &pool.dma, GFP_KERNEL);
+			if (!pool.virt) {
+				mutex_unlock(&glock);
+				return -ENOMEM;
+			}
+			/* the bus has dma-ranges 0 -> 0x20000000: the handle is the MIU address */
+			pool.bus = pool.dma;
+			pool.size = sz;
+			pool.dev = dev;
+			pool.own = true;
+			pool.valid = true;
+			pr_info("osm_cmdq: own ring pool bus %#x virt %p size %#x\n", pool.bus,
+				pool.virt, pool.size);
+		}
+		mutex_unlock(&glock);
+	}
 	e->probed = true;
 	dev_info(dev, "engine %lu, irq %d\n", id, e->irq);
 	return 0;
@@ -1138,6 +1170,9 @@ static void __exit osm_cmdq_exit(void)
 {
 	dump_stats();
 	platform_driver_unregister(&cmdq_driver);
+	/* the engines are gone, nothing uses the rings any more */
+	if (pool.own)
+		dma_free_coherent(pool.dev, pool.size, pool.virt, pool.dma);
 }
 
 module_init(osm_cmdq_init);

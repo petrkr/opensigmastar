@@ -23,7 +23,9 @@
 #             application at the same time.
 #        CMDQ = own (default) | vendor | shim: must match the CMDQ= the
 #             modules were built with (osm-build, make CMDQ=); own loads
-#             osm_cmdq before mhal, CMDQ_ARGS = its module parameters (shim
+#             osm_cmdq before mhal with its own 768 KB ring pool (own_pool=768,
+#             no mi_sys pool needed), CMDQ_ARGS = more/overriding module
+#             parameters, e.g. own_pool=0 for the mi_sys pool (shim
 #             is part of mhal, parameters mhal.ntrace=N, mhal.dump)
 #        ISPBIN = ISP tuning bin for V4L2=1, relative to /lib/firmware
 #             (default sstar/imx415.bin, empty = none)
@@ -54,7 +56,7 @@ load osm_compat
 load osm_sstar mma_heap=mma_heap_name0,miu=0,sz=${MMA_SZ:-0x9E9C000}
 case ${CMDQ:-own} in
 vendor | shim) ;;
-own) load osm_cmdq $CMDQ_ARGS ;;
+own) load osm_cmdq own_pool=768 $CMDQ_ARGS ;;
 *) die "CMDQ must be vendor, shim or own" ;;
 esac
 load mhal drv_venc_wrapper.fw_load_path="$FW/chagall.bin" $MHAL_ARGS

@@ -1,0 +1,13 @@
+# mhal exports that scripts/relink.py --tripwire turns into forwarding
+# tripwires (first call per symbol is logged, behaviour unchanged): families
+# that the default path (vpe=own, V4L2=1, CMDQ=own, wave5) should never call.
+# fnmatch patterns on the exported names of mhal.ko; nothing else is touched.
+# NOT listed on purpose: MHAL_LDC_*, MHAL_RGN_*/HalRgn* (OSD/COVER/LDC are wanted
+# later), MHAL_JPE_*, MHAL_CMDQ_*, MHAL_VENC (own stubs), ISP/VPE/SNR.
+MHAL_AUDIO_*
+MHAL_DISP_*
+MHAL_DIVP_*
+MHAL_DIS_*
+MhalPnl*
+MhalMipiTx*
+MHalMipiTx*

@@ -46,3 +46,8 @@ endif
 ifeq ($(OSM_VENC),own)
 mhal-y += mhal_venc_own.o
 endif
+
+# mhal tripwires (make VENC=own or TRIPWIRE=<file>, scripts/relink.py --tripwire)
+ifneq ($(OSM_TRIPWIRE),)
+mhal-y += mhal_tripwire.o mhal_tw_wrap.o
+endif

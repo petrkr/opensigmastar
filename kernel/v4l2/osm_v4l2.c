@@ -98,6 +98,9 @@ struct osm_node {
 	wait_queue_head_t wq;
 	struct task_struct *thread;
 	u32 sequence;
+	/* zero-copy: buffers held by the backend by vb2 index (thread, stop_streaming after it) */
+	struct osm_buf *owned[VIDEO_MAX_FRAME];
+	unsigned int nowned;
 };
 
 struct osm_dev {
@@ -146,19 +149,24 @@ static void osm_pick_filler(struct osm_dev *d)
 	WRITE_ONCE(d->filler, f);
 }
 
-static struct osm_buf *osm_take_buf(struct osm_node *n)
+static struct osm_buf *osm_take_buf_nowait(struct osm_node *n)
 {
 	struct osm_buf *b;
 
-	wait_event_interruptible(n->wq, kthread_should_stop() || !list_empty(&n->bufs));
-	if (kthread_should_stop())
-		return NULL;
 	spin_lock_irq(&n->qlock);
 	b = list_first_entry_or_null(&n->bufs, struct osm_buf, list);
 	if (b)
 		list_del(&b->list);
 	spin_unlock_irq(&n->qlock);
 	return b;
+}
+
+static struct osm_buf *osm_take_buf(struct osm_node *n)
+{
+	wait_event_interruptible(n->wq, kthread_should_stop() || !list_empty(&n->bufs));
+	if (kthread_should_stop())
+		return NULL;
+	return osm_take_buf_nowait(n);
 }
 
 static void osm_put_back(struct osm_node *n, struct osm_buf *b, int ret)
@@ -250,21 +258,121 @@ static void osm_cpu_access(struct vb2_buffer *vb, bool begin)
 	}
 }
 
+/* a frame of the node is complete in b (copy or zero-copy): hand it to userspace */
+static void osm_frame_done(struct osm_node *n, struct osm_buf *b, u64 ts)
+{
+	struct osm_dev *d = n->d;
+	u32 seq;
+
+	osm_set_payload(n, &b->vb.vb2_buf);
+	b->vb.vb2_buf.timestamp = ts ? ts : ktime_get_ns();
+	b->vb.sequence = n->sequence++;
+	b->vb.field = V4L2_FIELD_NONE;
+	ts = b->vb.vb2_buf.timestamp;
+	seq = b->vb.sequence;
+	vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	if (READ_ONCE(d->filler) == n)
+		osm_meta_fill(d, ts, seq);
+}
+
+enum osm_zc { OSM_ZC_UNKNOWN, OSM_ZC_ON, OSM_ZC_OFF };
+
+/* hand b to the backend; the chroma follows the luma in plane 0 of NV12 */
+static int osm_zc_queue(struct osm_node *n, struct osm_buf *b)
+{
+	struct vb2_buffer *vb = &b->vb.vb2_buf;
+	const struct osm_v4l2_backend *be = n->d->be;
+	dma_addr_t y = vb2_dma_contig_plane_dma_addr(vb, 0);
+	dma_addr_t uv = osm_is_nv12m(n) ? vb2_dma_contig_plane_dma_addr(vb, 1) :
+			y + OSM_Y_PAYLOAD(n->w, n->h);
+	int ret;
+
+	if (vb->index >= ARRAY_SIZE(n->owned) || n->owned[vb->index])
+		return -EBUSY;
+	ret = be->queue_buf(be->priv, n->port, vb->index, y, uv);
+	if (!ret) {
+		n->owned[vb->index] = b;
+		n->nowned++;
+	}
+	return ret;
+}
+
+/*
+ * One round of the zero-copy loop: give the backend every queued buffer,
+ * then wait for a filled one. With nothing held this blocks for a buffer.
+ * *zc becomes OSM_ZC_OFF when the backend cannot do zero-copy (the buffer
+ * that probed it stays at the head of the list for the copy path).
+ */
+static void osm_zc_step(struct osm_node *n, enum osm_zc *zc)
+{
+	const struct osm_v4l2_backend *be = n->d->be;
+	struct osm_buf *b;
+	u64 ts = 0;
+	u32 idx = U32_MAX;
+	int ret;
+
+	b = n->nowned ? osm_take_buf_nowait(n) : osm_take_buf(n);
+	while (b) {
+		ret = osm_zc_queue(n, b);
+		if (ret == -EOPNOTSUPP && *zc == OSM_ZC_UNKNOWN) {
+			*zc = OSM_ZC_OFF;
+			osm_put_back(n, b, -EAGAIN);
+			return;
+		}
+		if (ret) {
+			/* backend full: keep it queued until a frame is returned */
+			osm_put_back(n, b, ret == -ENOSPC ? -EAGAIN : ret);
+			break;
+		}
+		*zc = OSM_ZC_ON;
+		b = osm_take_buf_nowait(n);
+	}
+	if (!n->nowned || kthread_should_stop())
+		return;
+	ret = be->dequeue_buf(be->priv, n->port, &idx, &ts);
+	if (ret == -EAGAIN)
+		return;
+	if (!ret || (ret != -ENODEV && idx < ARRAY_SIZE(n->owned))) {
+		b = idx < ARRAY_SIZE(n->owned) ? n->owned[idx] : NULL;
+		if (!b) {
+			pr_warn_ratelimited("osm_v4l2: backend returned buffer %u not held\n", idx);
+			msleep(20);
+			return;
+		}
+		n->owned[idx] = NULL;
+		n->nowned--;
+		if (ret) {
+			pr_warn_ratelimited("osm_v4l2: dequeue: %d\n", ret);
+			vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		} else {
+			osm_frame_done(n, b, ts);
+		}
+		return;
+	}
+	pr_warn_ratelimited("osm_v4l2: dequeue: %d\n", ret);
+	msleep(20);
+}
+
 static int osm_thread(void *data)
 {
 	struct osm_node *n = data;
 	struct osm_dev *d = n->d;
 	const struct osm_v4l2_backend *be = d->be;
+	enum osm_zc zc = be->queue_buf && be->dequeue_buf ? OSM_ZC_UNKNOWN : OSM_ZC_OFF;
 
 	while (!kthread_should_stop()) {
-		struct osm_buf *b = osm_take_buf(n);
+		struct osm_buf *b;
 		u32 ysize = OSM_Y_PAYLOAD(n->w, n->h);
 		u32 uvsize = OSM_UV_PAYLOAD(n->w, n->h);
 		u64 ts = 0;
 		void *uv;
-		u32 seq;
 		int ret;
 
+		if (zc != OSM_ZC_OFF) {
+			osm_zc_step(n, &zc);
+			continue;
+		}
+		b = osm_take_buf(n);
 		if (!b)
 			continue;
 		/* NV12: the chroma follows the luma in plane 0 */
@@ -279,15 +387,7 @@ static int osm_thread(void *data)
 			osm_put_back(n, b, ret);
 			continue;
 		}
-		osm_set_payload(n, &b->vb.vb2_buf);
-		b->vb.vb2_buf.timestamp = ts ? ts : ktime_get_ns();
-		b->vb.sequence = n->sequence++;
-		b->vb.field = V4L2_FIELD_NONE;
-		ts = b->vb.vb2_buf.timestamp;
-		seq = b->vb.sequence;
-		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		if (READ_ONCE(d->filler) == n)
-			osm_meta_fill(d, ts, seq);
+		osm_frame_done(n, b, ts);
 	}
 	return 0;
 }
@@ -396,6 +496,16 @@ static void osm_return_bufs(struct osm_node *n, enum vb2_buffer_state st)
 {
 	struct osm_buf *b, *t;
 	unsigned long flags;
+	unsigned int i;
+
+	/* zero-copy: the thread is gone and the backend stopped, nobody writes them */
+	for (i = 0; i < ARRAY_SIZE(n->owned); i++) {
+		if (n->owned[i]) {
+			vb2_buffer_done(&n->owned[i]->vb.vb2_buf, st);
+			n->owned[i] = NULL;
+		}
+	}
+	n->nowned = 0;
 
 	spin_lock_irqsave(&n->qlock, flags);
 	list_for_each_entry_safe(b, t, &n->bufs, list) {

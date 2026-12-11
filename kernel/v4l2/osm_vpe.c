@@ -18,9 +18,12 @@
  *   SclPortSizeConfig, SclPreCropConfig, per ISP frame end SclProcess +
  *   SclSetWaitDone + KickOff of cmdq1, a completed frame = SCL irq type 2.
  *
- * A ring of NV12 buffers (coherent CMA) is the SCL destination; the newest
- * completed one is copied to the V4L2 buffer by osm_vpe_read() (zero-copy into
- * vb2 is stage 4b). Teardown: SCL, then ISP; no IspDeInit/MHalVpeDeInit.
+ * Destination of the SCL (stage 4b, module parameter own_zc=1, default): the vb2
+ * buffers of the front, handed over by osm_vpe_queue() and returned in completion
+ * order by osm_vpe_dequeue(); no frame is copied. With own_zc=0 a ring of NV12
+ * buffers (coherent CMA) is the destination and the newest completed one is
+ * copied to the V4L2 buffer by osm_vpe_read(). Teardown: SCL, then ISP; no
+ * IspDeInit/MHalVpeDeInit.
  *
  * License note: this file is linked into osm_pipe, which uses proprietary mhal
  * symbols, so it uses no GPL-only kernel symbols (no alloc_workqueue,
@@ -49,6 +52,9 @@
 static uint own_bufs = 5;
 module_param(own_bufs, uint, 0444);
 MODULE_PARM_DESC(own_bufs, "vpe=own: NV12 1080p ring buffers (3..8; 2 in flight + 1 being copied + 1 spare = 4, default 5)");
+static uint own_zc = 1;
+module_param(own_zc, uint, 0444);
+MODULE_PARM_DESC(own_zc, "vpe=own: 1 = the SCL writes into the V4L2 buffers (zero-copy), 0 = own ring + copy");
 static uint own_init = 1;
 module_param(own_init, uint, 0444);
 MODULE_PARM_DESC(own_init, "vpe=own: call MHalVpeInit/MHalVpeIspInit on the first start (0 after an osm_pipe reload in the same boot: CameraInit runs once per mhal life)");
@@ -89,11 +95,11 @@ module_param(cnt_skipped, uint, 0444);
 MODULE_PARM_DESC(cnt_skipped, "ISP frame ends without a submit: 2 frames in flight already or no free buffer");
 module_param(cnt_failed, uint, 0444);
 module_param(cnt_delivered, uint, 0444);
-MODULE_PARM_DESC(cnt_delivered, "frames copied out by osm_vpe_read()");
+MODULE_PARM_DESC(cnt_delivered, "frames delivered by osm_vpe_dequeue() / copied out by osm_vpe_read()");
 module_param(cnt_dropped, uint, 0444);
 MODULE_PARM_DESC(cnt_dropped, "completed frames discarded because a newer one was ready");
 module_param(cnt_timeouts, uint, 0444);
-MODULE_PARM_DESC(cnt_timeouts, "osm_vpe_read() calls that found no frame within 200 ms");
+MODULE_PARM_DESC(cnt_timeouts, "osm_vpe_read() / osm_vpe_dequeue() calls that found no frame within 200 ms");
 
 /* vendor entry points: mhal (ISP, VIF, SNR, own SCL) and osm_cmdq */
 extern int MHalVpeInit(void *ops);
@@ -173,7 +179,8 @@ struct snr_plane {		/* MHal_SNR_GetPlaneInfo, 72 bytes */
 /* SCL output: NV12, stride = width, UV plane right behind the Y plane [E0 SclProcess decode] */
 #define SCL_UV_OFF	(OSM_VPE_W * OSM_VPE_H)
 #define SCL_BUF_SIZE	(SCL_UV_OFF + SCL_UV_OFF / 2)	/* 3110400 B */
-#define MAX_BUFS	8
+#define MAX_BUFS	8	/* ring buffers (own_zc=0) */
+#define NSLOT		16	/* slots: ring buffers, or vb2 buffers held in zero-copy (queue gives -ENOSPC beyond) */
 /* frames programmed ahead: the program of frame N+2 is queued while N runs [E0 (b) item 4] */
 #define INFLIGHT	2
 
@@ -183,12 +190,15 @@ struct snr_plane {		/* MHal_SNR_GetPlaneInfo, 72 bytes */
 #define CQ_KICK		15
 #define CQ_IDLE		17
 
-enum slot_state { S_FREE, S_QUEUED, S_DONE, S_READING };
+/* S_AVAIL: zero-copy buffer given by the front, not programmed yet */
+enum slot_state { S_FREE, S_QUEUED, S_DONE, S_READING, S_AVAIL };
 
 struct slot {
 	dma_addr_t dma;
 	void *virt;
-	u32 miu;
+	u32 miu;		/* Y plane */
+	u32 uv_miu;		/* UV plane */
+	u32 idx;		/* zero-copy: vb2 index */
 	u32 seq;		/* completion order, valid in S_DONE */
 	u8 state;
 };
@@ -215,8 +225,9 @@ static struct {
 
 	/* ring: slot states, completion FIFO of the programmed frames */
 	spinlock_t lock;	/* slots, fifo, nq, ndone, seq (taken in the SCL hardirq) */
-	struct slot slot[MAX_BUFS];
-	uint nbuf, next, fifo[MAX_BUFS], fhead, nq, ndone, seq;
+	struct slot slot[NSLOT];
+	uint nbuf, next, fifo[NSLOT], fhead, nq, ndone, seq;
+	uint afifo[NSLOT], ahead, na;	/* zero-copy: slots given by the front, in order */
 	wait_queue_head_t wq;
 	struct mutex sub_lock;	/* submit, down, report */
 	struct mutex rd_lock;	/* one reader at a time, excluded from down() */
@@ -326,7 +337,7 @@ static irqreturn_t scl_isr(int irq, void *dev)
 		if (o.nq) {
 			struct slot *s = &o.slot[o.fifo[o.fhead]];
 
-			o.fhead = (o.fhead + 1) % MAX_BUFS;
+			o.fhead = (o.fhead + 1) % NSLOT;
 			o.nq--;
 			s->state = S_DONE;
 			s->seq = ++o.seq;
@@ -342,9 +353,9 @@ static irqreturn_t scl_isr(int irq, void *dev)
 }
 
 /*
- * SclProcess + SetWaitDone for one free ring buffer, then KickOff (nobody else
- * kicks cmdq1: MISYS-PLAN 5.4 RE 3). Skipped while INFLIGHT frames are queued or no
- * buffer is free. May sleep (cmdq ring wait): task context only.
+ * SclProcess + SetWaitDone for one free ring buffer (own_zc: the oldest buffer given
+ * by the front), then KickOff (nobody else kicks cmdq1: MISYS-PLAN 5.4 RE 3).
+ * Skipped while INFLIGHT frames are queued or no buffer is free. May sleep (cmdq ring wait): task context only.
  */
 static int scl_submit(void)
 {
@@ -358,14 +369,23 @@ static int scl_submit(void)
 	if (o.stop)
 		goto out;
 	spin_lock_irqsave(&o.lock, fl);
-	if (o.nq < INFLIGHT) {
+	if (o.nq < INFLIGHT && own_zc) {
+		if (o.na) {
+			s = &o.slot[o.afifo[o.ahead]];
+			o.ahead = (o.ahead + 1) % NSLOT;
+			o.na--;
+			s->state = S_QUEUED;
+			o.fifo[(o.fhead + o.nq) % NSLOT] = s - o.slot;
+			o.nq++;
+		}
+	} else if (o.nq < INFLIGHT) {
 		for (i = 0; i < o.nbuf; i++) {
 			n = (o.next + i) % o.nbuf;
 			if (o.slot[n].state == S_FREE) {
 				s = &o.slot[n];
 				o.next = (n + 1) % o.nbuf;
 				s->state = S_QUEUED;
-				o.fifo[(o.fhead + o.nq) % MAX_BUFS] = n;
+				o.fifo[(o.fhead + o.nq) % NSLOT] = n;
 				o.nq++;
 				break;
 			}
@@ -379,13 +399,13 @@ static int scl_submit(void)
 	memset(en, 0, sizeof(o.entries));
 	/* entry layout: MISYS-PLAN 5.4 step 6 (E0 SclProcess decode) */
 	*(u64 *)&en[0x00 / 4] = s->miu;
-	*(u64 *)&en[0x08 / 4] = (u64)s->miu + SCL_UV_OFF;
+	*(u64 *)&en[0x08 / 4] = s->uv_miu;
 	en[0x18 / 4] = OSM_VPE_W;			/* strides */
 	en[0x1c / 4] = OSM_VPE_W;
 	*(u64 *)&en[0x30 / 4] = (u64)s->miu + SCL_UV_OFF - 1;	/* last bytes */
-	*(u64 *)&en[0x38 / 4] = (u64)s->miu + SCL_BUF_SIZE - 1;
+	*(u64 *)&en[0x38 / 4] = (u64)s->uv_miu + SCL_UV_OFF / 2 - 1;
 	*(u64 *)&en[0x48 / 4] = s->miu;
-	*(u64 *)&en[0x50 / 4] = (u64)s->miu + SCL_UV_OFF;
+	*(u64 *)&en[0x50 / 4] = s->uv_miu;
 	en[0x60 / 4] = (u32)(s - o.slot) << 16 | OSM_VPE_H;
 	en[0x68 / 4] = 1;				/* port enable */
 	VND(r, MHalVpeSclProcess(o.scl, o.iface, en, 1));
@@ -475,13 +495,14 @@ static void scl_down(void)
 	spin_lock_irqsave(&o.lock, fl);
 	o.nq = o.ndone = o.fhead = 0;
 	spin_unlock_irqrestore(&o.lock, fl);
-	for (i = 0; i < o.nbuf; i++) {
+	/* zero-copy slots are the front's buffers: just forgotten (the SCL is stopped above) */
+	for (i = 0; i < NSLOT; i++) {
 		if (o.slot[i].virt)
 			dma_free_coherent(osm_msys_device(), SCL_BUF_SIZE, o.slot[i].virt, o.slot[i].dma);
 		o.slot[i].virt = NULL;
 		o.slot[i].state = S_FREE;
 	}
-	o.nbuf = 0;
+	o.nbuf = o.ahead = o.na = 0;
 	if (o.svc) {
 		r = MHAL_CMDQ_ReleaseSysCmdqService(o.cmdq_id);
 		pr_debug("osm_pipe: own VPE: ReleaseSysCmdqService(%d) %d\n", o.cmdq_id, r);
@@ -508,13 +529,13 @@ static int scl_up(void)
 	uint i;
 	int ret;
 
-	if (own_bufs < 3 || own_bufs > MAX_BUFS) {
+	if (!own_zc && (own_bufs < 3 || own_bufs > MAX_BUFS)) {
 		pr_err("osm_pipe: own_bufs must be 3..%d\n", MAX_BUFS);
 		return -EINVAL;
 	}
 	atomic_set(&o.pending, 0);
 	o.stop = false;
-	o.nq = o.ndone = o.fhead = o.next = o.seq = 0;
+	o.nq = o.ndone = o.fhead = o.next = o.seq = o.ahead = o.na = 0;
 
 	/* 1. cmdq1 as mi_sys MI_SYS_IMPL_GetCMDQ: GetFreeId, desc {200000, 4}, force_riu 0, then
 	 * WriteDummyReg(0) + KickOff (fence init) [MISYS-PLAN 5.4 RE 2] */
@@ -567,8 +588,8 @@ static int scl_up(void)
 	*(u32 *)&pcfg[0x14] = scfg[1];		/* output size of the port */
 	STEP_V("SclPreCropConfig", MHalVpeSclPreCropConfig(o.scl, (u32 *)pcfg, SENSOR_H << 16 | SENSOR_W));
 
-	/* 5. ring: coherent CMA (write-combined), MIU address as osm_e1 / isp_alloc.c */
-	for (i = 0; i < own_bufs; i++) {
+	/* 5. ring: coherent CMA (write-combined), MIU address as osm_e1 / isp_alloc.c; none in zero-copy */
+	for (i = 0; i < (own_zc ? 0 : own_bufs); i++) {
 		struct slot *s = &o.slot[i];
 
 		s->virt = dma_alloc_coherent(osm_msys_device(), SCL_BUF_SIZE, &s->dma, GFP_KERNEL);
@@ -579,12 +600,16 @@ static int scl_up(void)
 			goto fail;
 		}
 		s->miu = (u32)Chip_Phys_to_MIU(s->dma);
+		s->uv_miu = s->miu + SCL_UV_OFF;
 		s->state = S_FREE;
 	}
-	o.nbuf = own_bufs;
+	o.nbuf = own_zc ? 0 : own_bufs;
 
-	/* 6. prime: two sets before the first end burst [E0 (b) item 4], then one per ISP frame end */
-	for (i = 0; i < INFLIGHT; i++) {
+	/*
+	 * 6. prime: two sets before the first end burst [E0 (b) item 4], then one per ISP frame end.
+	 * Zero-copy: osm_vpe_queue() primes as the buffers arrive.
+	 */
+	for (i = 0; i < (own_zc ? 0 : INFLIGHT); i++) {
 		ret = scl_submit();
 		if (ret)
 			goto fail;
@@ -819,6 +844,49 @@ void osm_vpe_down(void)
 		cnt_delivered ? cnt_copy_us_sum / cnt_delivered : 0);
 }
 
+/* zero-copy: take a buffer of the front (its planes are bus addresses) and program it if the SCL has room */
+int osm_vpe_queue(u32 idx, u64 y_dma, u64 uv_dma)
+{
+	struct slot *s = NULL;
+	unsigned long fl;
+	uint i;
+	int ret = 0;
+
+	if (!own_zc)
+		return -EOPNOTSUPP;
+	mutex_lock(&o.rd_lock);		/* excludes down() */
+	spin_lock_irqsave(&o.lock, fl);
+	if (!o.up) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	for (i = 0; i < NSLOT; i++) {
+		if (o.slot[i].state == S_FREE) {
+			if (!s)
+				s = &o.slot[i];
+		} else if (o.slot[i].idx == idx) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+	}
+	if (!s) {
+		ret = -ENOSPC;
+		goto unlock;
+	}
+	s->idx = idx;
+	s->miu = (u32)Chip_Phys_to_MIU(y_dma);
+	s->uv_miu = (u32)Chip_Phys_to_MIU(uv_dma);
+	s->state = S_AVAIL;
+	o.afifo[(o.ahead + o.na) % NSLOT] = s - o.slot;
+	o.na++;
+unlock:
+	spin_unlock_irqrestore(&o.lock, fl);
+	if (!ret && READ_ONCE(o.nq) < INFLIGHT)
+		scl_submit();	/* a failure is counted there; the buffer stays queued */
+	mutex_unlock(&o.rd_lock);
+	return ret;
+}
+
 static bool frame_ready(void)
 {
 	return READ_ONCE(o.ndone) || !READ_ONCE(o.up);
@@ -885,30 +953,67 @@ out:
 	return ret;
 }
 
+/* zero-copy: oldest completed buffer; it is the front's again once returned */
+int osm_vpe_dequeue(u32 *idx)
+{
+	struct slot *s = NULL;
+	unsigned long fl;
+	uint i;
+	int ret = 0;
+
+	*idx = U32_MAX;
+	if (!own_zc)
+		return -EOPNOTSUPP;
+	mutex_lock(&o.rd_lock);
+	wait_event_timeout(o.wq, frame_ready(), msecs_to_jiffies(200));
+	spin_lock_irqsave(&o.lock, fl);
+	if (!o.up) {
+		ret = -ENODEV;
+	} else if (!o.ndone) {
+		cnt_timeouts++;
+		ret = -EAGAIN;
+	} else {
+		for (i = 0; i < NSLOT; i++) {
+			struct slot *c = &o.slot[i];
+
+			if (c->state == S_DONE && (!s || (int)(c->seq - s->seq) < 0))
+				s = c;
+		}
+		o.ndone--;
+		s->state = S_FREE;
+		*idx = s->idx;
+		cnt_delivered++;
+	}
+	spin_unlock_irqrestore(&o.lock, fl);
+	mutex_unlock(&o.rd_lock);
+	return ret;
+}
+
 /* write 1: one log line with the counters and the ring state */
 static int report_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned long fl;
-	uint nq, nd, st[MAX_BUFS] = {}, i;
-	char b[MAX_BUFS + 1];
+	uint nq, nd, na, st[NSLOT] = {}, i;
+	char b[NSLOT + 1];
 
 	spin_lock_irqsave(&o.lock, fl);
 	nq = o.nq;
 	nd = o.ndone;
-	for (i = 0; i < o.nbuf; i++)
+	na = o.na;
+	for (i = 0; i < NSLOT; i++)
 		st[i] = o.slot[i].state;
 	spin_unlock_irqrestore(&o.lock, fl);
-	for (i = 0; i < MAX_BUFS; i++)
-		b[i] = i < o.nbuf ? "FQDR"[st[i]] : '-';
-	b[MAX_BUFS] = 0;
-	pr_info("osm_pipe: own VPE: isp irq calls %u start %u end %u other %u | scl irq calls %u t1 %u t2 %u t8 %u other %u orphan %u | submitted %u skipped %u failed %u | delivered %u dropped %u timeouts %u | copy us max %lu avg %lu | queued %u done %u ring %s\n",
+	for (i = 0; i < NSLOT; i++)
+		b[i] = own_zc || i < o.nbuf ? "FQDRA"[st[i]] : '-';
+	b[NSLOT] = 0;
+	pr_info("osm_pipe: own VPE: isp irq calls %u start %u end %u other %u | scl irq calls %u t1 %u t2 %u t8 %u other %u orphan %u | submitted %u skipped %u failed %u | delivered %u dropped %u timeouts %u | copy us max %lu avg %lu | queued %u done %u avail %u ring %s\n",
 		cnt_isp_calls, cnt_isp_start, cnt_isp_end, cnt_isp_other, cnt_scl_calls, cnt_scl_t1,
 		cnt_scl_t2, cnt_scl_t8, cnt_scl_other, cnt_scl_orphan, cnt_submitted, cnt_skipped,
 		cnt_failed, cnt_delivered, cnt_dropped, cnt_timeouts, cnt_copy_us_max,
-		cnt_delivered ? cnt_copy_us_sum / cnt_delivered : 0, nq, nd, b);
+		cnt_delivered ? cnt_copy_us_sum / cnt_delivered : 0, nq, nd, na, b);
 	return 0;
 }
 
 static const struct kernel_param_ops report_ops = { .set = report_set };
 module_param_cb(report, &report_ops, NULL, 0200);
-MODULE_PARM_DESC(report, "vpe=own: write 1 to log the counters and the ring state (F free, Q programmed, D done, R being copied)");
+MODULE_PARM_DESC(report, "vpe=own: write 1 to log the counters and the ring state (F free, Q programmed, D done, R being copied, A given by the front, not programmed)");

@@ -86,6 +86,34 @@ struct osm_v4l2_backend {
 	int (*read_frame)(void *priv, u32 port, void *y, u32 ysize, void *uv,
 			  u32 uvsize, u64 *ts_ns);
 	/*
+	 * Optional zero-copy pair (pull model), used instead of read_frame when
+	 * the first queue_buf of a node does not return -EOPNOTSUPP.
+	 *
+	 * queue_buf: hand vb2 buffer idx (its index in the queue) to the
+	 * backend, which DMAs one NV12 frame (stride = width) into it: luma at
+	 * y_dma, chroma at uv_dma (bus addresses of the front's device, the
+	 * front checked the plane sizes for the node's format). 0, or
+	 * -EOPNOTSUPP (zero-copy not possible for this port/mode: the front
+	 * uses read_frame for the node), -ENODEV (pipeline down), -ENOSPC (the
+	 * backend holds as many buffers as it can), -EBUSY (idx is held
+	 * already). On an error the buffer is not held.
+	 *
+	 * dequeue_buf: wait up to about 200 ms for the oldest filled buffer
+	 * (completion order, none is dropped). 0 with *idx = the buffer and
+	 * *ts_ns = capture time (as read_frame; 0 = the front stamps it).
+	 * -EAGAIN: timeout, -ENODEV: pipeline down; both leave *idx unset.
+	 * Any other error is fatal for the buffer named by *idx (the front
+	 * returns it to vb2 with an error) or, with *idx == U32_MAX, for no
+	 * buffer in particular (the front retries after a pause).
+	 *
+	 * After stop() returns the backend holds none of the buffers and the
+	 * hardware does not write them any more; buffers it still held are
+	 * forgotten (the front returns them to vb2). Both callbacks are
+	 * called from the capture thread of the node only, never after stop().
+	 */
+	int (*queue_buf)(void *priv, u32 port, u32 idx, u64 y_dma, u64 uv_dma);
+	int (*dequeue_buf)(void *priv, u32 port, u32 *idx, u64 *ts_ns);
+	/*
 	 * Image controls (pipeline-wide). set_ctrl may be called right after start(): the
 	 * backend keeps the value until the 3A accepts it. get_ctrl returns
 	 * the value in effect (EXPO_US/GAIN: the current exposure) or

@@ -1069,12 +1069,38 @@ out:
 	return ret;
 }
 
+/* zero-copy into the front's buffers: vpe=own, port 0 only */
+static int pipe_queue_buf(void *priv, u32 port, u32 idx, u64 y_dma, u64 uv_dma)
+{
+	if (!own || port != 0)
+		return -EOPNOTSUPP;
+	return osm_vpe_queue(idx, y_dma, uv_dma);
+}
+
+static int pipe_dequeue_buf(void *priv, u32 port, u32 *idx, u64 *ts_ns)
+{
+	struct pipe *p = priv;
+	int ret;
+
+	if (!own || port != 0)
+		return -EOPNOTSUPP;
+	ret = osm_vpe_dequeue(idx);
+	*ts_ns = 0;
+	if (!ret) {
+		p->frames++;
+		pipe_first_frame(p);
+	}
+	return ret;
+}
+
 static const struct osm_v4l2_backend pipe_be = {
 	.name = "osm_pipe",
 	.priv = &pipe_state,
 	.start = pipe_start,
 	.stop = pipe_stop,
 	.read_frame = pipe_read_frame,
+	.queue_buf = pipe_queue_buf,
+	.dequeue_buf = pipe_dequeue_buf,
 	.set_ctrl = pipe_set_ctrl,
 	.get_ctrl = pipe_get_ctrl,
 	.read_stats = pipe_read_stats,

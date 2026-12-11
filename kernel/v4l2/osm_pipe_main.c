@@ -14,7 +14,7 @@
  * Two pipelines, chosen at load time with vpe=: "vendor" (default, the code in
  * this file: mi_sys/mi_vif/mi_vpe) or "own" (osm_vpe.c: the same hardware
  * driven through the mhal entry points only, no mi_* module needed; ports 0..2
- * NV12, no statistics node). The image controls below are shared.
+ * NV12). The image controls and the statistics node below are shared.
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -39,7 +39,7 @@ module_param_string(isp_bin, isp_bin, sizeof(isp_bin), 0444);
 MODULE_PARM_DESC(isp_bin, "ISP tuning bin (firmware name) applied at stream start, e.g. sstar/imx415.bin");
 static char vpe_mode[8] = "vendor";
 module_param_string(vpe, vpe_mode, sizeof(vpe_mode), 0444);
-MODULE_PARM_DESC(vpe, "pipeline: vendor (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: ports 0..2 NV12, ports 1 and 2 zero-copy only, no stats node)");
+MODULE_PARM_DESC(vpe, "pipeline: vendor (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: ports 0..2 NV12, ports 1 and 2 zero-copy only)");
 static bool own;	/* vpe=own */
 static uint dump_frames = 2;
 module_param(dump_frames, uint, 0644);
@@ -1157,8 +1157,7 @@ static int __init osm_pipe_init(void)
 	be.owner = THIS_MODULE;
 	stat_ae = kmalloc(AE_HW_SIZE, GFP_KERNEL);
 	stat_awb = kmalloc(AWB_HW_SIZE, GFP_KERNEL);
-	/* vpe=own: the statistics node is not offered (the ISP API path itself does not use MI, but it is untested there) */
-	if (!stat_ae || !stat_awb || own)
+	if (!stat_ae || !stat_awb)
 		be.read_stats = NULL;
 	if (own)
 		be.name = "osm_pipe (own VPE, mhal only)";

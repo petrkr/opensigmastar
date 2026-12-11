@@ -27,10 +27,12 @@
 #             no mi_sys pool needed), CMDQ_ARGS = more/overriding module
 #             parameters, e.g. own_pool=0 for the mi_sys pool (shim
 #             is part of mhal, parameters mhal.ntrace=N, mhal.dump)
-#        VPE = vendor (default) | own: own loads osm_pipe with vpe=own and does NOT
-#             load mi_common, mi_sys, mi_rgn, mi_ldc, mi_vif, mi_vpe (port 0
-#             1920x1080 NV12 only, no stats node, see docs/MISYS-PLAN.md);
-#             needs V4L2=1 and CMDQ=own. The first osm_pipe of a boot calls
+#        VPE = own | vendor: own loads osm_pipe with vpe=own and does NOT
+#             load mi_common, mi_sys, mi_rgn, mi_ldc, mi_vif, mi_vpe (ports
+#             0..2 NV12 and the stats node, see docs/MISYS-PLAN.md); needs
+#             V4L2=1 and CMDQ=own. Default: own with V4L2=1 and CMDQ=own,
+#             else vendor (the MI stack for userspace MI applications).
+#             The first osm_pipe of a boot calls
 #             MHalVpeInit/IspInit; after an osm_pipe reload in the same boot
 #             add PIPE_ARGS="own_init=0".
 #        ISPBIN = ISP tuning bin for V4L2=1, relative to /lib/firmware
@@ -66,7 +68,8 @@ own) load osm_cmdq own_pool=768 $CMDQ_ARGS ;;
 *) die "CMDQ must be vendor, shim or own" ;;
 esac
 load mhal drv_venc_wrapper.fw_load_path="$FW/chagall.bin" $MHAL_ARGS
-case ${VPE:-vendor} in
+[ -n "$VPE" ] || { [ "${V4L2:-0}" = 1 ] && [ "${CMDQ:-own}" = own ] && VPE=own || VPE=vendor; }
+case $VPE in
 vendor) ;;
 own)
 	[ "${V4L2:-0}" = 1 ] || die "VPE=own needs V4L2=1 (the own pipeline is a backend of osm_pipe)"
@@ -74,7 +77,7 @@ own)
 	;;
 *) die "VPE must be vendor or own" ;;
 esac
-if [ "${VPE:-vendor}" = vendor ]; then
+if [ "$VPE" = vendor ]; then
 	load mi_common
 	load mi_sys cmdQBufSize=768 logBufSize=256 bEnableMmu=0
 fi
@@ -83,13 +86,13 @@ fi
 # and mi_ldc are load dependencies of mi_vpe; no mi_venc: H.264 comes from
 # the mainline wave5 encoder, JPEG from sstar-jpe; no mi_sensor: osm_pipe
 # calls the MHal_SNR_* sensor layer in mhal directly
-if [ "${VPE:-vendor}" = vendor ]; then
+if [ "$VPE" = vendor ]; then
 	for n in mi_rgn mi_ldc mi_vif mi_vpe; do
 		load $n
 	done
 fi
 
-if [ "${VPE:-vendor}" = vendor ] && [ ! -e /dev/mi_poll ]; then
+if [ "$VPE" = vendor ] && [ ! -e /dev/mi_poll ]; then
 	major=$(awk '$2 == "mi_poll" { print $1 }' /proc/devices)
 	[ -n "$major" ] || die "mi_poll not in /proc/devices"
 	mknod /dev/mi_poll c "$major" 0 || die "mknod /dev/mi_poll failed"
@@ -117,5 +120,5 @@ if [ "${V4L2:-0}" = 1 ]; then
 	done
 	load osm_isp
 	load osm_v4l2
-	load osm_pipe isp_bin="${ISPBIN-sstar/imx415.bin}" vpe="${VPE:-vendor}" $PIPE_ARGS
+	load osm_pipe isp_bin="${ISPBIN-sstar/imx415.bin}" vpe="$VPE" $PIPE_ARGS
 fi

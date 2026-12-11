@@ -11,10 +11,10 @@
  * libraries): the kernel 3A in mhal runs the exposure, the ISP tuning bin
  * is applied with osm_isp_load_bin() once the pipeline runs.
  *
- * Two pipelines, chosen at load time with vpe=: "vendor" (default, the code in
- * this file: mi_sys/mi_vif/mi_vpe) or "own" (osm_vpe.c: the same hardware
- * driven through the mhal entry points only, no mi_* module needed; ports 0..2
- * NV12). The image controls and the statistics node below are shared.
+ * Two pipelines, chosen at load time with vpe=: "own" (default, osm_vpe.c: the
+ * hardware driven through the mhal entry points only, no mi_* module needed;
+ * ports 0..2 NV12) or "vendor" (the code in this file: mi_sys/mi_vif/mi_vpe).
+ * The image controls and the statistics node below are shared.
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -37,9 +37,9 @@ MODULE_PARM_DESC(sensor, "sensor pad (default 0)");
 static char isp_bin[128];
 module_param_string(isp_bin, isp_bin, sizeof(isp_bin), 0444);
 MODULE_PARM_DESC(isp_bin, "ISP tuning bin (firmware name) applied at stream start, e.g. sstar/imx415.bin");
-static char vpe_mode[8] = "vendor";
+static char vpe_mode[8] = "own";
 module_param_string(vpe, vpe_mode, sizeof(vpe_mode), 0444);
-MODULE_PARM_DESC(vpe, "pipeline: vendor (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: ports 0..2 NV12, ports 1 and 2 zero-copy only)");
+MODULE_PARM_DESC(vpe, "pipeline: own (default, mhal only: ports 0..2 NV12, ports 1 and 2 zero-copy only) or vendor (needs mi_sys/mi_vif/mi_vpe loaded)");
 static bool own;	/* vpe=own */
 static uint dump_frames = 2;
 module_param(dump_frames, uint, 0644);

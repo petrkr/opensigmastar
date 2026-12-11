@@ -13,8 +13,8 @@
  *
  * Two pipelines, chosen at load time with vpe=: "vendor" (default, the code in
  * this file: mi_sys/mi_vif/mi_vpe) or "own" (osm_vpe.c: the same hardware
- * driven through the mhal entry points only, no mi_* module needed; port 0,
- * 1920x1080 NV12, no statistics node). The image controls below are shared.
+ * driven through the mhal entry points only, no mi_* module needed; ports 0..2
+ * NV12, no statistics node). The image controls below are shared.
  */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -39,7 +39,7 @@ module_param_string(isp_bin, isp_bin, sizeof(isp_bin), 0444);
 MODULE_PARM_DESC(isp_bin, "ISP tuning bin (firmware name) applied at stream start, e.g. sstar/imx415.bin");
 static char vpe_mode[8] = "vendor";
 module_param_string(vpe, vpe_mode, sizeof(vpe_mode), 0444);
-MODULE_PARM_DESC(vpe, "pipeline: mi (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: port 0 1920x1080 NV12, no stats node)");
+MODULE_PARM_DESC(vpe, "pipeline: vendor (default, needs mi_sys/mi_vif/mi_vpe loaded) or own (mhal only: ports 0..2 NV12, ports 1 and 2 zero-copy only, no stats node)");
 static bool own;	/* vpe=own */
 static uint dump_frames = 2;
 module_param(dump_frames, uint, 0644);
@@ -481,41 +481,57 @@ static bool port_size_ok(struct pipe *p, u32 port, u32 w, u32 h)
 	return true;
 }
 
+static void size_warn(struct pipe *p, u32 port, u32 w, u32 h)
+{
+	pr_warn_ratelimited("osm_pipe: port %u %ux%u is not a valid down-scale of its source (%ux%u sensor output, port 2: port 1 when running; even, at most %u:1, 1:1 in both axes only; a running port 2 must stay a down-scale of port 1)\n",
+			    port, w, h, p->base_w, p->base_h, VPE_MAX_DOWN);
+}
+
 /*
- * vpe=own: port 0 at 1920x1080 only. Ports 1/2 need the per-port SCL programming and the
- * cascade rules (port 2 behind port 1) of the MI path with the buffer layout of those ports,
- * which E0 shows only through mi_vpe; other port 0 sizes are not backed by a trace.
+ * vpe=own: the same size rules as above (the base is the fixed 3840x2160 the own SCL takes).
+ * The pipeline base comes up with the first port and goes down with the last one; the ports
+ * are started and stopped by osm_vpe independently.
  */
 static int own_start(struct pipe *p, u32 port, u32 width, u32 height, u32 fps)
 {
+	bool was_up;
 	int ret;
 
-	if (port != 0) {
-		pr_warn_ratelimited("osm_pipe: vpe=own: port %u is not supported (port 0 only)\n", port);
-		return -EOPNOTSUPP;
-	}
-	if (width != OSM_VPE_W || height != OSM_VPE_H) {
-		pr_warn_ratelimited("osm_pipe: vpe=own: port 0 runs %ux%u only (asked %ux%u)\n",
-				    OSM_VPE_W, OSM_VPE_H, width, height);
+	if (port >= VPE_NPORTS)
 		return -EINVAL;
-	}
 	mutex_lock(&p->lock);
 	if (p->ports & BIT(port)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
-	p->snr = sensor;
-	p->frames = 0;
-	ctl_reset(p);
-	ret = osm_vpe_up(p->snr, isp_bin, fps);
-	if (!ret) {
-		p->base_w = 3840;
-		p->base_h = 2160;
-		p->size_w[0] = width;
-		p->size_h[0] = height;
-		p->ports = BIT(0);
+	p->base_w = OSM_VPE_IN_W;
+	p->base_h = OSM_VPE_IN_H;
+	if (!port_size_ok(p, port, width, height)) {
+		size_warn(p, port, width, height);
+		ret = -EINVAL;
+		goto unlock;
+	}
+	was_up = p->up;
+	if (!was_up) {
+		p->snr = sensor;
+		p->frames = 0;
+		ctl_reset(p);
+		ret = osm_vpe_up(p->snr, isp_bin, fps);
+		if (ret)
+			goto unlock;
 		p->up = true;
 	}
+	ret = osm_vpe_port_start(port, width, height);
+	if (ret) {
+		if (!was_up) {
+			osm_vpe_down();
+			p->up = false;
+		}
+		goto unlock;
+	}
+	p->size_w[port] = width;
+	p->size_h[port] = height;
+	p->ports |= BIT(port);
 unlock:
 	mutex_unlock(&p->lock);
 	return ret;
@@ -544,8 +560,7 @@ static int pipe_start(void *priv, u32 port, u32 width, u32 height, u32 fps)
 			goto unlock;
 	}
 	if (!port_size_ok(p, port, width, height)) {
-		pr_warn_ratelimited("osm_pipe: port %u %ux%u is not a valid down-scale of its source (%ux%u sensor output, port 2: port 1 when running; even, at most %u:1, 1:1 in both axes only; a running port 2 must stay a down-scale of port 1)\n",
-				    port, width, height, p->base_w, p->base_h, VPE_MAX_DOWN);
+		size_warn(p, port, width, height);
 		ret = -EINVAL;
 		goto fail;
 	}
@@ -577,10 +592,13 @@ static void pipe_stop(void *priv, u32 port)
 
 	mutex_lock(&p->lock);
 	if (own) {
-		if (port == 0 && p->ports & BIT(0)) {
-			osm_vpe_down();
-			p->ports = 0;
-			p->up = false;
+		if (port < VPE_NPORTS && p->ports & BIT(port)) {
+			osm_vpe_port_stop(port);
+			p->ports &= ~BIT(port);
+			if (!p->ports) {
+				osm_vpe_down();
+				p->up = false;
+			}
 		}
 	} else if (port < VPE_NPORTS && p->ports & BIT(port)) {
 		vpe_port_off(p, port);
@@ -659,9 +677,7 @@ static int pipe_read_frame(void *priv, u32 port, void *y, u32 ysize, void *uv,
 	u32 w, h;
 
 	if (own) {
-		if (port != 0)
-			return -EINVAL;
-		ret = osm_vpe_read(y, ysize, uv, uvsize);
+		ret = osm_vpe_read(port, y, ysize, uv, uvsize);
 		*ts_ns = 0;
 		if (!ret) {
 			p->frames++;
@@ -1069,12 +1085,12 @@ out:
 	return ret;
 }
 
-/* zero-copy into the front's buffers: vpe=own, port 0 only */
+/* zero-copy into the front's buffers: vpe=own, every port */
 static int pipe_queue_buf(void *priv, u32 port, u32 idx, u64 y_dma, u64 uv_dma)
 {
-	if (!own || port != 0)
+	if (!own)
 		return -EOPNOTSUPP;
-	return osm_vpe_queue(idx, y_dma, uv_dma);
+	return osm_vpe_queue(port, idx, y_dma, uv_dma);
 }
 
 static int pipe_dequeue_buf(void *priv, u32 port, u32 *idx, u64 *ts_ns)
@@ -1082,9 +1098,9 @@ static int pipe_dequeue_buf(void *priv, u32 port, u32 *idx, u64 *ts_ns)
 	struct pipe *p = priv;
 	int ret;
 
-	if (!own || port != 0)
+	if (!own)
 		return -EOPNOTSUPP;
-	ret = osm_vpe_dequeue(idx);
+	ret = osm_vpe_dequeue(port, idx);
 	*ts_ns = 0;
 	if (!ret) {
 		p->frames++;
